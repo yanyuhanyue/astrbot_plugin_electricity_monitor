@@ -164,6 +164,24 @@ class ElectricityStore:
                 "last_alert_error",
                 "TEXT NOT NULL DEFAULT ''",
             )
+            migration_key = "migrated_upstream_diagnostics_to_warning"
+            migrated = connection.execute(
+                "SELECT value FROM settings WHERE key = ?",
+                (migration_key,),
+            ).fetchone()
+            if not migrated:
+                connection.execute(
+                    """
+                    UPDATE diagnostics
+                    SET level = 'warning'
+                    WHERE level = 'error'
+                      AND message LIKE '寝室查询失败：易校园%'
+                    """
+                )
+                connection.execute(
+                    "INSERT INTO settings(key, value) VALUES (?, '1')",
+                    (migration_key,),
+                )
 
     @property
     def revision(self) -> int:
@@ -647,7 +665,7 @@ class ElectricityStore:
         room_key: str,
         *,
         since: int | None = None,
-        limit: int = 5000,
+        limit: int = 20_000,
     ) -> list[dict[str, Any]]:
         conditions = ["room_key = ?"]
         params: list[Any] = [room_key]
@@ -658,13 +676,20 @@ class ElectricityStore:
         with self._lock, self._connect() as connection:
             rows = connection.execute(
                 f"""
+                WITH recent AS (
+                    SELECT
+                        room_key, captured_at, value_text,
+                        balance_text, room_name
+                    FROM readings
+                    WHERE {' AND '.join(conditions)}
+                    ORDER BY captured_at DESC
+                    LIMIT ?
+                )
                 SELECT
                     room_key, captured_at, value_text value,
                     balance_text balance, room_name
-                FROM readings
-                WHERE {' AND '.join(conditions)}
+                FROM recent
                 ORDER BY captured_at ASC
-                LIMIT ?
                 """,
                 tuple(params),
             ).fetchall()

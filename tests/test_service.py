@@ -5,7 +5,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
-from core.client import AuthExpiredError
+from core.client import AuthExpiredError, ElectricityApiError
 from core.models import Reading, RoomRef
 from core.service import ElectricityMonitorService
 from core.storage import ElectricityStore
@@ -186,6 +186,25 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("登录态已过期", self.sent[0][1])
         self.assertEqual(second["queried_rooms"], 0)
         self.assertEqual(len(self.sent), 1)
+
+    async def test_transient_upstream_failure_is_not_classified_as_auth_error(self):
+        subscription = self.subscribe("qq:GroupMessage:1", "240")
+        service = ElectricityMonitorService(
+            self.store,
+            FakeClient(
+                error=ElectricityApiError(
+                    "易校园接口调用失败：校园网络服务维护中，请稍后再试"
+                )
+            ),
+            self.send,
+        )
+
+        report = await service.query_subscription(subscription["id"], now=2000)
+
+        self.assertTrue(report["errors"])
+        self.assertEqual(self.store.auth_snapshot()["state"], "valid")
+        diagnostic = self.store.list_diagnostics()[0]
+        self.assertEqual(diagnostic["level"], "warning")
 
     async def test_failed_auth_notice_retries_until_success(self):
         self.store.set_admin_notice_umo(self.private)

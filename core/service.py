@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Any
 
-from .client import AuthExpiredError, ElectricityClient
+from .client import AuthExpiredError, ElectricityClient, ElectricityClientError
 from .models import Reading, RoomRef, display_decimal
 from .storage import ElectricityStore
 
@@ -189,7 +189,11 @@ class ElectricityMonitorService:
                 self.store.add_diagnostic(
                     room_key,
                     f"寝室查询失败：{message}",
-                    level="error",
+                    level=(
+                        "warning"
+                        if isinstance(exc, ElectricityClientError)
+                        else "error"
+                    ),
                     now=now,
                 )
                 report["errors"].append(
