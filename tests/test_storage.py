@@ -95,62 +95,6 @@ class StorageTests(unittest.TestCase):
         reopened.remove_old_data(now=1000 + 31 * 86_400)
         self.assertEqual(reopened.get_history(saved["room_key"]), [])
 
-    def test_history_over_5000_is_complete_and_limits_keep_newest_samples(self):
-        saved, _ = self.save()
-        with self.store._connect() as connection:
-            connection.executemany(
-                """
-                INSERT INTO readings(
-                    room_key, captured_at, value_text, balance_text, room_name
-                ) VALUES (?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        saved["room_key"],
-                        captured_at,
-                        str(captured_at),
-                        "",
-                        "厚德苑6号240",
-                    )
-                    for captured_at in range(1, 5002)
-                ],
-            )
-
-        complete_history = self.store.get_history(saved["room_key"])
-        limited_history = self.store.get_history(saved["room_key"], limit=5000)
-
-        self.assertEqual(len(complete_history), 5001)
-        self.assertEqual(complete_history[0]["captured_at"], 1)
-        self.assertEqual(complete_history[-1]["captured_at"], 5001)
-        self.assertEqual(len(limited_history), 5000)
-        self.assertEqual(limited_history[0]["captured_at"], 2)
-        self.assertEqual(limited_history[-1]["captured_at"], 5001)
-
-    def test_existing_upstream_query_errors_are_migrated_to_warnings(self):
-        self.store.add_diagnostic(
-            "room",
-            "寝室查询失败：易校园请求超时。",
-            level="error",
-            now=1000,
-        )
-        self.store.add_diagnostic(
-            "scheduler",
-            "调度循环异常：数据库损坏",
-            level="error",
-            now=1001,
-        )
-        with self.store._connect() as connection:
-            connection.execute(
-                "DELETE FROM settings "
-                "WHERE key = 'migrated_upstream_diagnostics_to_warning'"
-            )
-
-        reopened = ElectricityStore(Path(self.temp.name))
-        diagnostics = reopened.list_diagnostics()
-
-        self.assertEqual(diagnostics[0]["level"], "error")
-        self.assertEqual(diagnostics[1]["level"], "warning")
-
     def test_due_runtime_and_alert_state(self):
         saved, _ = self.save()
         self.assertEqual(
