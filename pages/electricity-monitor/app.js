@@ -9,6 +9,9 @@
     selectedUmo: "",
     editingRoom: null,
     quickHistoryToken: 0,
+    qrLoginFlowId: "",
+    qrLoginPollTimer: null,
+    qrLoginPolling: false,
   };
   const $ = (selector) => document.querySelector(selector);
 
@@ -535,6 +538,128 @@
     statusEl.textContent = `状态：${labels[status] || status}。${mask}${credentials.error ? `。${credentials.error}` : ""}`;
   }
 
+  function stopQrLoginPolling() {
+    if (state.qrLoginPollTimer) {
+      clearInterval(state.qrLoginPollTimer);
+      state.qrLoginPollTimer = null;
+    }
+    state.qrLoginPolling = false;
+  }
+
+  function renderQrLoginStatus(result, { includeImage = false } = {}) {
+    const labels = {
+      waiting_scan: "等待扫码",
+      callback_received: "已扫码",
+      exchanging: "正在验证",
+      authorized: "登录成功",
+      rejected: "登录失败",
+      expired: "已过期",
+    };
+    $("#qrLoginPanel").hidden = false;
+    const phase = String(result.phase || "waiting_scan");
+    const terminal = ["authorized", "rejected", "expired"].includes(phase);
+    $("#qrLoginPanel").classList.toggle("terminal", terminal);
+    const phaseEl = $("#qrLoginPhase");
+    phaseEl.className = `qr-phase ${phase}`;
+    phaseEl.textContent = labels[phase] || phase;
+    $("#qrLoginResult").textContent = result.result || "等待易校园返回授权结果。";
+    $("#qrLoginExpiry").textContent = terminal
+      ? "本次扫码流程已结束。"
+      : `二维码剩余有效时间：${Math.max(0, Number(result.seconds_remaining || 0))} 秒`;
+    $("#qrLoginSecurity").textContent = result.secure_callback
+      ? `回调已使用 HTTPS：${result.callback_origin}`
+      : `当前回调使用 HTTP：${result.callback_origin}。建议在公网环境配置 HTTPS 反向代理。`;
+    if (includeImage && result.qr_image) {
+      $("#qrLoginCodeFrame").hidden = false;
+      $("#qrLoginImage").src = result.qr_image;
+    } else if (terminal) {
+      $("#qrLoginCodeFrame").hidden = true;
+      $("#qrLoginImage").removeAttribute("src");
+    }
+    $("#restartQrLoginButton").hidden = !terminal;
+  }
+
+  async function pollQrLogin() {
+    if (!state.qrLoginFlowId || state.qrLoginPolling) return;
+    state.qrLoginPolling = true;
+    try {
+      const result = await apiPost("credentials/verify", {
+        flow_id: state.qrLoginFlowId,
+      });
+      renderQrLoginStatus(result);
+      if (["authorized", "rejected", "expired"].includes(result.phase)) {
+        stopQrLoginPolling();
+        if (result.phase === "authorized") {
+          toast(result.result);
+          await loadData();
+        } else if (result.phase === "rejected") {
+          toast(result.result, "error");
+        }
+      }
+    } catch (error) {
+      stopQrLoginPolling();
+      $("#qrLoginResult").textContent = error.message || String(error);
+      $("#qrLoginPhase").className = "qr-phase rejected";
+      $("#qrLoginPhase").textContent = "状态读取失败";
+      $("#restartQrLoginButton").hidden = false;
+    } finally {
+      state.qrLoginPolling = false;
+    }
+  }
+
+  async function startQrLogin() {
+    stopQrLoginPolling();
+    state.qrLoginFlowId = "";
+    const preflight = await apiPost("credentials/save", {
+      mode: "qr_preflight",
+    });
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 7000);
+      let response;
+      try {
+        response = await fetch(`${preflight.probe_url}?_=${Date.now()}`, {
+          method: "GET",
+          mode: "cors",
+          cache: "no-store",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+      const probe = response.ok ? await response.json() : {};
+      if (
+        !response.ok
+        || probe.status !== "ok"
+        || probe.service !== preflight.service
+      ) {
+        throw new Error(`回调探测返回异常状态（HTTP ${response.status}）。`);
+      }
+    } catch (error) {
+      const detail = error?.name === "AbortError"
+        ? "连接超时"
+        : (error?.message || String(error));
+      const bindPort = Number(preflight.bind_port || 6190);
+      renderQrLoginStatus({
+        phase: "rejected",
+        result: [
+          `无法访问扫码回调地址 ${preflight.callback_origin}（${detail}）。`,
+          `Docker 部署请发布 ${bindPort}:${bindPort}，或让反向代理转发到容器 ${bindPort} 端口；HTTPS Dashboard 还需配置 qr_callback_public_url。`,
+          "也可以使用下方的手动 Cookie 登录。",
+        ].join("\n"),
+        callback_origin: preflight.callback_origin,
+        secure_callback: preflight.secure_callback,
+      });
+      throw new Error("扫码回调端口不可访问，二维码未生成。");
+    }
+    const result = await apiPost("credentials/save", { mode: "qr" });
+    state.qrLoginFlowId = result.flow_id;
+    renderQrLoginStatus(result, { includeImage: true });
+    state.qrLoginPollTimer = setInterval(pollQrLogin, 2000);
+  }
+
   function uniqueAlias(base) {
     const used = new Set(selectedSubscriptions().map((item) => item.alias.toLowerCase()));
     if (!used.has(base.toLowerCase())) return base;
@@ -892,6 +1017,8 @@
     toast(result.message);
     await loadData();
   }));
+  $("#startQrLoginButton").addEventListener("click", () => busy($("#startQrLoginButton"), startQrLogin));
+  $("#restartQrLoginButton").addEventListener("click", () => busy($("#restartQrLoginButton"), startQrLogin));
   $("#verifyCredentialsButton").addEventListener("click", () => busy($("#verifyCredentialsButton"), async () => {
     const result = await apiPost("credentials/verify");
     toast(result.message);
@@ -943,5 +1070,6 @@
     }
   }
 
+  window.addEventListener("beforeunload", stopQrLoginPolling);
   initialize();
 })();

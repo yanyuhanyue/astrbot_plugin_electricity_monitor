@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>易校园电费监控</title>
-  <link rel="stylesheet" href="./style.css?v=1.4.2">
+  <link rel="stylesheet" href="./style.css?v=1.5.0">
 </head>
 <body>
   <main class="page-shell">
@@ -189,14 +189,45 @@
             </div>
           </div>
           <p id="credentialStatus" class="credential-state unknown">正在读取。</p>
-          <label class="field">shiroJID<input id="shiroJID" type="password" autocomplete="off" placeholder="可粘贴纯值或完整 Cookie"></label>
-          <label class="field">ymId（可选）<input id="ymId" type="password" autocomplete="off" placeholder="新版接口未携带时可留空"></label>
-          <div class="button-row left">
-            <button id="saveCredentialsButton" class="button">保存并验证</button>
-            <button id="verifyCredentialsButton" class="button button-outline">验证现有登录态</button>
-            <button id="clearCredentialsButton" class="button button-destructive">清除</button>
+
+          <div class="qr-login-card">
+            <div class="qr-login-heading">
+              <div>
+                <div class="qr-eyebrow">推荐方式</div>
+                <h3>使用易校园 App 扫码登录</h3>
+                <p>二维码 5 分钟内有效，只能使用一次。验证成功后才会替换现有登录态。</p>
+              </div>
+              <button id="startQrLoginButton" class="button">生成二维码</button>
+            </div>
+            <div id="qrLoginPanel" class="qr-login-panel" hidden>
+              <div id="qrLoginCodeFrame" class="qr-code-frame">
+                <img id="qrLoginImage" alt="易校园扫码登录二维码" width="260" height="260">
+              </div>
+              <div class="qr-login-copy">
+                <span id="qrLoginPhase" class="qr-phase waiting_scan">等待扫码</span>
+                <p id="qrLoginResult">请使用易校园 App 内的扫一扫。</p>
+                <p id="qrLoginExpiry" class="description"></p>
+                <p id="qrLoginSecurity" class="description"></p>
+                <button id="restartQrLoginButton" class="button button-outline">重新生成</button>
+              </div>
+            </div>
           </div>
-          <p class="description">成功查询后会自动接收并保存服务端滚动更新的 shiroJID；登录失败响应不会覆盖凭据。ymId 不是 areaId。</p>
+
+          <details class="manual-card credential-manual">
+            <summary>手动导入 Cookie（备用）</summary>
+            <div class="manual-body">
+              <label class="field">shiroJID<input id="shiroJID" type="password" autocomplete="off" placeholder="可粘贴纯值或完整 Cookie"></label>
+              <label class="field">ymId（可选）<input id="ymId" type="password" autocomplete="off" placeholder="新版接口未携带时可留空"></label>
+              <button id="saveCredentialsButton" class="button">保存并验证</button>
+              <p class="description">登录失败响应不会覆盖凭据。ymId 不是 areaId。</p>
+            </div>
+          </details>
+
+          <div class="button-row left credential-actions">
+            <button id="verifyCredentialsButton" class="button button-outline">验证现有登录态</button>
+            <button id="clearCredentialsButton" class="button button-destructive">清除登录态</button>
+          </div>
+          <p class="description">扫码或成功查询后，插件会自动接收并保存服务端滚动更新的 shiroJID。</p>
         </article>
 
         <article class="card">
@@ -256,6 +287,6 @@
     </section>
   </main>
   <div id="toastStack" class="toast-stack"></div>
-  <script src="./app.js?v=1.4.2"></script>
+  <script src="./app.js?v=1.5.0"></script>
 </body>
 </html>

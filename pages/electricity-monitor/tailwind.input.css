@@ -424,6 +424,87 @@
     @apply border-border bg-muted/40 text-muted-foreground;
   }
 
+  .qr-login-card {
+    @apply rounded-lg border border-primary/20 bg-primary/5 p-4;
+  }
+
+  .qr-login-heading {
+    @apply flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between;
+  }
+
+  .qr-login-heading h3 {
+    @apply mt-1 text-base font-semibold text-foreground;
+  }
+
+  .qr-login-heading p {
+    @apply mt-1 text-sm text-muted-foreground;
+  }
+
+  .qr-eyebrow {
+    @apply text-xs font-semibold uppercase tracking-wider text-primary;
+  }
+
+  .qr-login-panel {
+    @apply mt-4 grid gap-5 border-t border-primary/15 pt-4 sm:grid-cols-[auto_minmax(0,1fr)] sm:items-center;
+  }
+
+  .qr-login-panel[hidden],
+  .qr-login-copy .button[hidden],
+  .qr-code-frame[hidden] {
+    display: none;
+  }
+
+  .qr-login-panel.terminal {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .qr-code-frame {
+    @apply mx-auto flex aspect-square h-auto w-full max-w-[280px] items-center justify-center rounded-lg border bg-white p-2 shadow-sm;
+  }
+
+  .qr-code-frame img {
+    @apply block aspect-square h-auto w-full max-w-[260px];
+  }
+
+  .qr-login-copy {
+    @apply min-w-0;
+  }
+
+  .qr-login-copy > p {
+    @apply mt-3;
+  }
+
+  .qr-login-copy .button {
+    @apply mt-4;
+  }
+
+  .qr-phase {
+    @apply inline-flex rounded-full border px-2.5 py-1 text-xs font-semibold;
+  }
+
+  .qr-phase.waiting_scan,
+  .qr-phase.callback_received,
+  .qr-phase.exchanging {
+    @apply border-chart-4/30 bg-chart-4/10 text-chart-4;
+  }
+
+  .qr-phase.authorized {
+    @apply border-chart-2/30 bg-chart-2/10 text-chart-2;
+  }
+
+  .qr-phase.rejected,
+  .qr-phase.expired {
+    @apply border-destructive/30 bg-destructive/10 text-destructive;
+  }
+
+  .credential-manual {
+    @apply mt-4;
+  }
+
+  .credential-actions {
+    @apply mt-4;
+  }
+
   .toast-stack {
     @apply fixed bottom-6 right-6 z-20 grid gap-2;
   }

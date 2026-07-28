@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import time
+import urllib.parse
 from functools import wraps
 from typing import Any
 
@@ -12,6 +13,7 @@ from quart import request
 
 from .client import AuthExpiredError
 from .models import RoomRef
+from .qr_auth import QrAuthorizationManager
 from .session_identity import parse_session_identity
 from .storage import RevisionConflict, dedupe_sessions
 
@@ -24,6 +26,20 @@ log = logging.getLogger(__name__)
 class PluginPageApi:
     def __init__(self, plugin: Any):
         self.plugin = plugin
+        config = getattr(plugin, "config", {}) or {}
+        self.qr_auth = QrAuthorizationManager(
+            plugin,
+            bind_host=str(
+                config.get("qr_callback_bind_host", "0.0.0.0")
+            ),
+            bind_port=int(config.get("qr_callback_port", 6190)),
+        )
+
+    async def initialize(self) -> None:
+        await self.qr_auth.start_listener()
+
+    async def close(self) -> None:
+        await self.qr_auth.close()
 
     def register_routes(self) -> None:
         routes = (
@@ -85,6 +101,15 @@ class PluginPageApi:
     async def save_credentials(self):
         await self._require_dashboard_admin()
         payload = await self._json_payload()
+        mode = str(payload.get("mode", "") or "")
+        if mode == "qr_preflight":
+            return self._ok(
+                self.qr_auth.preflight(self._qr_callback_public_base())
+            )
+        if mode == "qr":
+            return self._ok(
+                await self.qr_auth.begin(self._qr_callback_public_base())
+            )
         shiro_jid = self._required(payload, "shiroJID")
         ym_id = str(payload.get("ymId", "") or "").strip()
         self._client().set_credentials(shiro_jid, ym_id)
@@ -137,6 +162,13 @@ class PluginPageApi:
 
     async def verify_credentials(self):
         await self._require_dashboard_admin()
+        payload = await request.get_json(silent=True)
+        if isinstance(payload, dict) and payload.get("flow_id"):
+            return self._ok(
+                await self.qr_auth.status(
+                    self._required(payload, "flow_id")
+                )
+            )
         self._store().set_auth_state("unknown", "")
         try:
             verification = await self._verify_login_state()
@@ -165,6 +197,7 @@ class PluginPageApi:
 
     async def clear_credentials(self):
         await self._require_dashboard_admin()
+        await self.qr_auth.cancel()
         self._client().clear_credentials()
         self._store().set_auth_state("unconfigured", "")
         self._store().mark_auth_notice_sent(False)
@@ -400,6 +433,32 @@ class PluginPageApi:
             allowed = await allowed
         if not allowed:
             raise PermissionError("WebUI 权限不足，只有管理员可以执行此操作。")
+
+    def _qr_callback_public_base(self) -> str:
+        configured = str(
+            (getattr(self.plugin, "config", {}) or {}).get(
+                "qr_callback_public_url",
+                "",
+            )
+            or ""
+        ).strip()
+        if configured:
+            return configured
+        forwarded_host = str(
+            request.headers.get("X-Forwarded-Host", "") or ""
+        ).split(",", 1)[0].strip()
+        raw_host = forwarded_host or str(getattr(request, "host", "") or "")
+        parsed = urllib.parse.urlsplit(f"//{raw_host}")
+        hostname = parsed.hostname or "127.0.0.1"
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        port = int(
+            (getattr(self.plugin, "config", {}) or {}).get(
+                "qr_callback_port",
+                6190,
+            )
+        )
+        return f"http://{hostname}:{port}"
 
     @staticmethod
     def _revision(payload: dict[str, Any]) -> int:

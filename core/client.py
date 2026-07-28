@@ -30,6 +30,7 @@ class ElectricityApiError(ElectricityClientError):
 
 class ElectricityClient:
     BASE_URL = "https://application.xiaofubao.com/app/electric"
+    APPLICATION_BASE = "https://application.xiaofubao.com"
 
     def __init__(
         self,
@@ -38,6 +39,8 @@ class ElectricityClient:
         request_interval: float = 2.0,
         timeout_seconds: float = 20.0,
         session: Any | None = None,
+        initial_credentials: dict[str, str] | None = None,
+        persist_credentials: bool = True,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -46,9 +49,19 @@ class ElectricityClient:
         self.timeout_seconds = max(3.0, float(timeout_seconds))
         self._session = session
         self._owns_session = session is None
+        self._persist_credentials = bool(persist_credentials)
         self._request_lock = asyncio.Lock()
         self._last_request_at = 0.0
-        self._credentials = self._load_credentials()
+        self._credentials = (
+            {
+                "shiroJID": str(
+                    initial_credentials.get("shiroJID", "") or ""
+                ).strip(),
+                "ymId": str(initial_credentials.get("ymId", "") or "").strip(),
+            }
+            if initial_credentials is not None
+            else self._load_credentials()
+        )
 
     async def initialize(self) -> None:
         if self._session is None:
@@ -76,7 +89,8 @@ class ElectricityClient:
         if not shiro:
             raise ValueError("shiroJID 不能为空。")
         self._credentials = {"shiroJID": shiro, "ymId": account}
-        self._atomic_write_credentials()
+        if self._persist_credentials:
+            self._atomic_write_credentials()
 
     def clear_credentials(self) -> None:
         self._credentials = {}
@@ -87,6 +101,126 @@ class ElectricityClient:
 
     async def verify_credentials(self) -> list[dict[str, str]]:
         return await self.query_areas()
+
+    async def exchange_qr_authorization(
+        self,
+        authorization_code: str,
+        *,
+        rooms: list[tuple[int, RoomRef]],
+        callback_context: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Exchange a one-time ymCode and validate it before persistence."""
+
+        code = str(authorization_code or "").strip()
+        if not code:
+            raise ValueError("易校园授权码为空。")
+        context = callback_context or {}
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        cookie_jar = aiohttp.CookieJar()
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+                "Chrome/120.0 Mobile Safari/537.36 YUNMA_APP"
+            ),
+            "Accept": "application/json",
+        }
+        try:
+            async with aiohttp.ClientSession(
+                timeout=timeout,
+                cookie_jar=cookie_jar,
+            ) as session:
+                async with session.get(
+                    f"{self.APPLICATION_BASE}/app",
+                    headers=headers,
+                ) as response:
+                    await response.read()
+                    if response.status >= 400:
+                        raise ElectricityApiError(
+                            f"易校园会话初始化失败（HTTP {response.status}）。"
+                        )
+                async with session.post(
+                    f"{self.APPLICATION_BASE}/app/login/getUser4Authorize",
+                    data={
+                        "code": code,
+                        "userId": "",
+                        "schoolCode": str(
+                            context.get("schoolCode", "") or ""
+                        ),
+                        "authType": str(
+                            context.get("authType", "2") or "2"
+                        ),
+                        "platform": str(context.get("platform", "") or ""),
+                    },
+                    headers={
+                        **headers,
+                        "X-Requested-With": "XMLHttpRequest",
+                    },
+                ) as response:
+                    text = await response.text()
+                    if response.status >= 400:
+                        raise ElectricityApiError(
+                            f"易校园授权交换失败（HTTP {response.status}）。"
+                        )
+                try:
+                    payload = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise ElectricityApiError(
+                        "易校园授权接口返回了无法解析的数据。"
+                    ) from exc
+                if not isinstance(payload, dict) or payload.get("success") is not True:
+                    message = (
+                        str(payload.get("message", "") or "").strip()
+                        if isinstance(payload, dict)
+                        else ""
+                    )
+                    raise AuthExpiredError(
+                        message or "易校园拒绝了本次扫码授权。"
+                    )
+                shiro_jid = _authorization_shiro_jid(
+                    cookie_jar,
+                    response,
+                )
+                if not shiro_jid:
+                    raise AuthExpiredError(
+                        "扫码授权成功，但未建立 shiroJID 会话。"
+                    )
+                temporary = ElectricityClient(
+                    self.data_dir,
+                    request_interval=self.request_interval,
+                    timeout_seconds=self.timeout_seconds,
+                    session=session,
+                    initial_credentials={
+                        "shiroJID": shiro_jid,
+                        "ymId": "",
+                    },
+                    persist_credentials=False,
+                )
+                errors = []
+                for subscription_id, room in rooms[:3]:
+                    try:
+                        await temporary.query_surplus(room)
+                    except AuthExpiredError:
+                        raise
+                    except ElectricityClientError as exc:
+                        errors.append(str(exc))
+                        continue
+                    return {
+                        "shiro_jid": temporary._credentials["shiroJID"],
+                        "verification": "room",
+                        "subscription_id": subscription_id,
+                    }
+                if rooms and errors:
+                    raise ElectricityApiError("；".join(errors))
+                return {
+                    "shiro_jid": temporary._credentials["shiroJID"],
+                    "verification": "authorization",
+                }
+        except asyncio.TimeoutError as exc:
+            raise ElectricityApiError("易校园扫码授权请求超时。") from exc
+        except aiohttp.ClientError as exc:
+            raise ElectricityApiError(
+                f"易校园扫码授权网络请求失败：{_redact(str(exc), code)}"
+            ) from exc
 
     async def query_areas(self) -> list[dict[str, str]]:
         payload = await self._request("queryArea", {"type": 1})
@@ -274,7 +408,8 @@ class ElectricityClient:
         if self._credentials.get("shiroJID", "") != request_shiro_jid:
             return False
         self._credentials["shiroJID"] = refreshed
-        self._atomic_write_credentials()
+        if self._persist_credentials:
+            self._atomic_write_credentials()
         return True
 
     def _load_credentials(self) -> dict[str, str]:
@@ -358,6 +493,20 @@ def _response_cookie(response: Any, name: str) -> str:
     if morsel is None:
         return ""
     return str(getattr(morsel, "value", "") or "").strip()
+
+
+def _cookie_jar_value(cookie_jar: Any, name: str) -> str:
+    for cookie in cookie_jar:
+        if str(getattr(cookie, "key", "") or "") == name:
+            return str(getattr(cookie, "value", "") or "").strip()
+    return ""
+
+
+def _authorization_shiro_jid(cookie_jar: Any, response: Any) -> str:
+    return _response_cookie(
+        response,
+        "shiroJID",
+    ) or _cookie_jar_value(cookie_jar, "shiroJID")
 
 
 def _normalize_shiro_jid(value: Any) -> str:

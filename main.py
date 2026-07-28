@@ -30,7 +30,7 @@ PLUGIN_NAME = "astrbot_plugin_electricity_monitor"
     PLUGIN_NAME,
     "烟雨寒月",
     "监控易校园寝室剩余电量，支持多会话、多寝室和低电量提醒。",
-    "1.4.1",
+    "1.5.0",
 )
 class ElectricityMonitorPlugin(Star):
     def __init__(
@@ -74,12 +74,16 @@ class ElectricityMonitorPlugin(Star):
                 self.config.get("scheduler_tick_seconds", 30)
             ),
         )
+        if self.page_api:
+            await self.page_api.initialize()
         await self.import_existing_sessions()
         if self.config.get("enabled", True):
             self.service.start()
         logger.info("[易校园电费监控] 插件已启动。")
 
     async def terminate(self):
+        if self.page_api:
+            await self.page_api.close()
         if self.service:
             await self.service.stop()
         if self.client:
@@ -90,7 +94,7 @@ class ElectricityMonitorPlugin(Star):
         if not callable(register_web_api):
             logger.warning(
                 "[易校园电费监控] 当前 AstrBot 不支持插件页面 API，"
-                "请升级到 4.24.2 或更高版本。"
+                "请升级到 4.26.7 或更高版本。"
             )
             return
         try:

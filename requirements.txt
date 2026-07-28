@@ -1,2 +1,2 @@
 aiohttp>=3.9
-
+qrcode>=7.4

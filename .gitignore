@@ -8,6 +8,10 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# Local-only test suite
+/tests/
+/pytest.ini
+
 # Local virtual environments
 .venv/
 venv/

@@ -22,5 +22,23 @@
     "type": "int",
     "default": 30,
     "hint": "用于检查到期订阅，不等于寝室查询频率。"
+  },
+  "qr_callback_bind_host": {
+    "description": "扫码回调监听地址",
+    "type": "string",
+    "default": "0.0.0.0",
+    "hint": "通常无需修改；容器部署时需把下方端口映射到宿主机。"
+  },
+  "qr_callback_port": {
+    "description": "扫码回调监听端口",
+    "type": "int",
+    "default": 6190,
+    "hint": "默认 6190。Docker 部署需发布此 TCP 端口，且避免与其他服务冲突。"
+  },
+  "qr_callback_public_url": {
+    "description": "扫码回调公网地址（可选）",
+    "type": "string",
+    "default": "",
+    "hint": "留空时按当前 WebUI 主机名和回调端口生成 http 地址；生产环境建议配置 HTTPS 反向代理地址，例如 https://bot.example.com/electricity-qr。"
   }
 }
