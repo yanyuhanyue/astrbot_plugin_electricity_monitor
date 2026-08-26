@@ -12,6 +12,7 @@
     qrLoginFlowId: "",
     qrLoginPollTimer: null,
     qrLoginPolling: false,
+    qrLoginPollFailures: 0,
   };
   const $ = (selector) => document.querySelector(selector);
 
@@ -586,6 +587,7 @@
       const result = await apiPost("credentials/verify", {
         flow_id: state.qrLoginFlowId,
       });
+      state.qrLoginPollFailures = 0;
       renderQrLoginStatus(result);
       if (["authorized", "rejected", "expired"].includes(result.phase)) {
         stopQrLoginPolling();
@@ -597,11 +599,23 @@
         }
       }
     } catch (error) {
-      stopQrLoginPolling();
-      $("#qrLoginResult").textContent = error.message || String(error);
-      $("#qrLoginPhase").className = "qr-phase rejected";
-      $("#qrLoginPhase").textContent = "状态读取失败";
-      $("#restartQrLoginButton").hidden = false;
+      state.qrLoginPollFailures += 1;
+      const message = error.message || String(error);
+      if (state.qrLoginPollFailures < 3) {
+        $("#qrLoginResult").textContent = `${message}\n状态读取暂时失败，正在自动重试（${state.qrLoginPollFailures}/3）。`;
+        $("#qrLoginPhase").className = "qr-phase exchanging";
+        $("#qrLoginPhase").textContent = "连接波动，正在重试";
+      } else {
+        stopQrLoginPolling();
+        $("#qrLoginPanel").classList.add("terminal");
+        $("#qrLoginResult").textContent = `${message}\n连续 3 次读取失败，请重新生成二维码。`;
+        $("#qrLoginPhase").className = "qr-phase rejected";
+        $("#qrLoginPhase").textContent = "状态读取失败";
+        $("#qrLoginExpiry").textContent = "本次扫码流程已结束。";
+        $("#qrLoginCodeFrame").hidden = true;
+        $("#qrLoginImage").removeAttribute("src");
+        $("#restartQrLoginButton").hidden = false;
+      }
     } finally {
       state.qrLoginPolling = false;
     }
@@ -610,6 +624,7 @@
   async function startQrLogin() {
     stopQrLoginPolling();
     state.qrLoginFlowId = "";
+    state.qrLoginPollFailures = 0;
     const preflight = await apiPost("credentials/save", {
       mode: "qr_preflight",
     });
@@ -1012,9 +1027,11 @@
       shiroJID: $("#shiroJID").value,
       ymId: $("#ymId").value,
     });
-    $("#shiroJID").value = "";
-    $("#ymId").value = "";
-    toast(result.message);
+    if (result.saved !== false) {
+      $("#shiroJID").value = "";
+      $("#ymId").value = "";
+    }
+    toast(result.message, result.saved === false ? "error" : undefined);
     await loadData();
   }));
   $("#startQrLoginButton").addEventListener("click", () => busy($("#startQrLoginButton"), startQrLogin));

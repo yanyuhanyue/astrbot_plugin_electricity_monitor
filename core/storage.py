@@ -5,13 +5,15 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from .models import Reading, RoomRef, normalize_subscription
 from .session_identity import (
     canonical_session_umo,
+    parse_session_identity,
     session_display_name,
     session_identity_key,
 )
@@ -125,6 +127,8 @@ class ElectricityStore:
 
                 CREATE INDEX IF NOT EXISTS idx_sessions_seen
                     ON sessions(last_seen DESC);
+                CREATE INDEX IF NOT EXISTS idx_sessions_identity
+                    ON sessions(platform, chat_type, session_id, last_seen DESC);
                 CREATE INDEX IF NOT EXISTS idx_subscriptions_umo
                     ON subscriptions(umo, enabled, updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_subscriptions_room
@@ -152,6 +156,7 @@ class ElectricityStore:
                 "balance_text",
                 "TEXT NOT NULL DEFAULT ''",
             )
+            self._repair_session_identity_fields(connection)
             self._ensure_column(
                 connection,
                 "subscription_runtime",
@@ -222,13 +227,20 @@ class ElectricityStore:
             chat_type=chat_type,
             session_id=session_id,
         )
+        parsed = parse_session_identity(canonical)
+        platform_text = parsed["platform"] if parsed else str(platform or "").strip()
+        chat_type_text = parsed["chat_type"] if parsed else str(chat_type or "").strip()
+        session_id_text = (
+            parsed["session_id"] if parsed else str(session_id or "").strip()
+        )
         with self._lock, self._connect() as connection:
             existing = None
-            if chat_type and session_id:
+            if platform_text and chat_type_text and session_id_text:
                 existing = connection.execute(
-                    "SELECT umo FROM sessions WHERE chat_type = ? AND session_id = ? "
+                    "SELECT umo FROM sessions "
+                    "WHERE platform = ? AND chat_type = ? AND session_id = ? "
                     "ORDER BY last_seen DESC LIMIT 1",
-                    (str(chat_type), str(session_id)),
+                    (platform_text, chat_type_text, session_id_text),
                 ).fetchone()
             target = str(existing["umo"]) if existing else canonical
             connection.execute(
@@ -249,14 +261,42 @@ class ElectricityStore:
                 """,
                 (
                     target,
-                    str(platform or ""),
-                    str(chat_type or ""),
-                    str(session_id or ""),
+                    platform_text,
+                    chat_type_text,
+                    session_id_text,
                     str(display_name or ""),
                     timestamp,
                 ),
             )
         return target
+
+    @staticmethod
+    def _repair_session_identity_fields(
+        connection: sqlite3.Connection,
+    ) -> None:
+        rows = connection.execute(
+            "SELECT umo, platform, chat_type, session_id FROM sessions"
+        ).fetchall()
+        for row in rows:
+            parsed = parse_session_identity(str(row["umo"] or ""))
+            if not parsed:
+                continue
+            expected = (
+                parsed["platform"],
+                parsed["chat_type"],
+                parsed["session_id"],
+            )
+            current = (
+                str(row["platform"] or ""),
+                str(row["chat_type"] or ""),
+                str(row["session_id"] or ""),
+            )
+            if current != expected:
+                connection.execute(
+                    "UPDATE sessions SET platform = ?, chat_type = ?, "
+                    "session_id = ? WHERE umo = ?",
+                    (*expected, row["umo"]),
+                )
 
     def list_sessions(self, limit: int = 1000) -> list[dict[str, Any]]:
         with self._lock, self._connect() as connection:
@@ -681,7 +721,7 @@ class ElectricityStore:
                         room_key, captured_at, value_text,
                         balance_text, room_name
                     FROM readings
-                    WHERE {' AND '.join(conditions)}
+                    WHERE {" AND ".join(conditions)}
                     ORDER BY captured_at DESC
                     LIMIT ?
                 )
@@ -804,9 +844,7 @@ class ElectricityStore:
         ).fetchone()
         current = int(row["value"] if row else 0)
         if int(expected_revision) != current:
-            raise RevisionConflict(
-                f"配置已更新，请刷新后重试（当前版本 {current}）。"
-            )
+            raise RevisionConflict(f"配置已更新，请刷新后重试（当前版本 {current}）。")
 
 
 def dedupe_sessions(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -816,6 +854,7 @@ def dedupe_sessions(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row.get("chat_type", ""),
             row.get("session_id", ""),
             row.get("umo", ""),
+            row.get("platform", ""),
         )
         current = selected.get(key)
         if current is None or int(row.get("last_seen") or 0) > int(

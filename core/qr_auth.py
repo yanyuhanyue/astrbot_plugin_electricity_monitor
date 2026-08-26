@@ -18,7 +18,6 @@ from aiohttp import web
 
 from .models import RoomRef
 
-
 AUTH_ENDPOINT = "https://auth.xiaofubao.com/authoriz/getCodeV2"
 YM_APP_ID = "1810181825222034"
 FLOW_TTL_SECONDS = 300
@@ -121,11 +120,7 @@ class QrAuthorizationManager:
 
     def preflight(self, public_base_url: str) -> dict[str, Any]:
         if self._runner is None:
-            detail = (
-                f"：{self._listener_error}"
-                if self._listener_error
-                else ""
-            )
+            detail = f"：{self._listener_error}" if self._listener_error else ""
             raise RuntimeError(f"扫码回调服务未启动{detail}")
         public_base = _normalize_public_base(public_base_url)
         return {
@@ -168,11 +163,7 @@ class QrAuthorizationManager:
 
     async def begin(self, public_base_url: str) -> dict[str, Any]:
         if self._runner is None:
-            detail = (
-                f"：{self._listener_error}"
-                if self._listener_error
-                else ""
-            )
+            detail = f"：{self._listener_error}" if self._listener_error else ""
             raise RuntimeError(f"扫码回调服务未启动{detail}")
         public_base = _normalize_public_base(public_base_url)
         now = int(time.time())
@@ -185,8 +176,7 @@ class QrAuthorizationManager:
                 raise ValueError("上一次扫码授权正在处理中，请稍候。")
             token = secrets.token_urlsafe(32)
             callback_url = (
-                f"{public_base}{CALLBACK_PATH}/"
-                f"{urllib.parse.quote(token, safe='')}"
+                f"{public_base}{CALLBACK_PATH}/{urllib.parse.quote(token, safe='')}"
             )
             query = urllib.parse.urlencode(
                 {
@@ -279,9 +269,7 @@ class QrAuthorizationManager:
             if self._flow.phase != "waiting_scan":
                 return False, "该二维码已经使用，不能重复提交。"
             code = str(
-                callback_params.get("ymCode")
-                or callback_params.get("code")
-                or ""
+                callback_params.get("ymCode") or callback_params.get("code") or ""
             ).strip()
             self._flow.callback_at = now
             if not code:
@@ -296,9 +284,7 @@ class QrAuthorizationManager:
             }
             self._flow.phase = "callback_received"
             self._flow.result = "已收到授权，正在建立并验证临时会话。"
-            self._exchange_task = asyncio.create_task(
-                self._exchange(self._flow.token)
-            )
+            self._exchange_task = asyncio.create_task(self._exchange(self._flow.token))
             return True, "授权已收到，正在验证登录态。"
 
     async def _exchange(self, token: str) -> None:
@@ -318,11 +304,11 @@ class QrAuthorizationManager:
                 rooms=rooms,
                 callback_context=context,
             )
-            self.plugin.client.set_credentials(
+            await self.plugin.service.replace_credentials(
                 result["shiro_jid"],
                 str(result.get("ym_id", "") or ""),
+                verified=True,
             )
-            self.plugin.service.mark_credentials_verified()
             room_validation_error = str(
                 result.get("room_validation_error", "") or ""
             ).strip()

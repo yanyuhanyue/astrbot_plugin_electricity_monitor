@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import shlex
 import time
-from pathlib import Path
 from typing import Any
 
 import astrbot.api.message_components as Comp
@@ -22,7 +21,6 @@ from .core import (
 )
 from .core.session_identity import parse_session_identity, session_display_name
 
-
 PLUGIN_NAME = "astrbot_plugin_electricity_monitor"
 
 
@@ -30,7 +28,7 @@ PLUGIN_NAME = "astrbot_plugin_electricity_monitor"
     PLUGIN_NAME,
     "烟雨寒月",
     "监控易校园寝室剩余电量，支持多会话、多寝室和低电量提醒。",
-    "1.5.1",
+    "1.5.2",
 )
 class ElectricityMonitorPlugin(Star):
     def __init__(
@@ -53,12 +51,8 @@ class ElectricityMonitorPlugin(Star):
         self.store = ElectricityStore(data_dir)
         self.client = ElectricityClient(
             data_dir,
-            request_interval=float(
-                self.config.get("request_interval_seconds", 2.0)
-            ),
-            timeout_seconds=float(
-                self.config.get("request_timeout_seconds", 20.0)
-            ),
+            request_interval=float(self.config.get("request_interval_seconds", 2.0)),
+            timeout_seconds=float(self.config.get("request_timeout_seconds", 20.0)),
         )
         await self.client.initialize()
         if (
@@ -70,9 +64,7 @@ class ElectricityMonitorPlugin(Star):
             self.store,
             self.client,
             self._send_text,
-            scheduler_tick_seconds=int(
-                self.config.get("scheduler_tick_seconds", 30)
-            ),
+            scheduler_tick_seconds=int(self.config.get("scheduler_tick_seconds", 30)),
         )
         if self.page_api:
             await self.page_api.initialize()
@@ -163,8 +155,7 @@ class ElectricityMonitorPlugin(Star):
                     enabled=enabled,
                 )
                 message = (
-                    f"{subscription['alias']} 监控已"
-                    f"{'开启' if enabled else '关闭'}。"
+                    f"{subscription['alias']} 监控已{'开启' if enabled else '关闭'}。"
                 )
             elif action in {"阈值", "threshold"}:
                 if not await self._can_manage(event):
@@ -296,8 +287,8 @@ class ElectricityMonitorPlugin(Star):
                 )
             data = result.get("data")
             if isinstance(data, dict):
-                nested_ok, nested_reason = ElectricityMonitorPlugin._send_result_success(
-                    data
+                nested_ok, nested_reason = (
+                    ElectricityMonitorPlugin._send_result_success(data)
                 )
                 if not nested_ok:
                     return nested_ok, nested_reason
@@ -410,10 +401,7 @@ class ElectricityMonitorPlugin(Star):
         if group is None:
             return False
         owner = str(getattr(group, "group_owner", "") or "")
-        admins = {
-            str(item)
-            for item in (getattr(group, "group_admins", None) or [])
-        }
+        admins = {str(item) for item in (getattr(group, "group_admins", None) or [])}
         return user_id == owner or user_id in admins
 
     def _record_session(
@@ -433,18 +421,19 @@ class ElectricityMonitorPlugin(Star):
         private = bool(event.is_private_chat())
         chat_type = "private" if private else "group"
         session_id = self._sender_id(event) if private else self._group_id(event)
-        display_name = (
-            event.get_sender_name() if private else self._group_name(event)
-        )
+        display_name = event.get_sender_name() if private else self._group_name(event)
         if not str(display_name or "").strip():
             display_name = session_display_name(chat_type, session_id)
-        recorded = self.store.register_session(
-            umo=umo,
-            platform=self._platform(event),
-            chat_type=chat_type,
-            session_id=session_id,
-            display_name=str(display_name),
-        ) or ""
+        recorded = (
+            self.store.register_session(
+                umo=umo,
+                platform=self._platform(event),
+                chat_type=chat_type,
+                session_id=session_id,
+                display_name=str(display_name),
+            )
+            or ""
+        )
         if recorded:
             self._session_record_cache[umo] = (now, recorded)
         return recorded

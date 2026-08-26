@@ -15,7 +15,6 @@ from .session_identity import (
 )
 from .storage import ElectricityStore
 
-
 SESSION_FIELDS = (
     "current",
     "conversations",
@@ -40,6 +39,7 @@ SESSION_METHODS = (
     "get_all",
     "list_all",
 )
+MAX_TRAVERSAL_DEPTH = 24
 
 
 class SessionImporter:
@@ -60,7 +60,11 @@ class SessionImporter:
         return {
             "sessions": sorted(
                 sessions.values(),
-                key=lambda item: (item["chat_type"], item["session_id"]),
+                key=lambda item: (
+                    item["platform"],
+                    item["chat_type"],
+                    item["session_id"],
+                ),
             ),
             "diagnostics": self.diagnostics,
         }
@@ -72,6 +76,7 @@ class SessionImporter:
                 item.get("chat_type"),
                 item.get("session_id"),
                 item.get("umo"),
+                item.get("platform"),
             )
             for item in store.list_sessions(limit=5000)
         }
@@ -82,6 +87,7 @@ class SessionImporter:
                 item["chat_type"],
                 item["session_id"],
                 item["umo"],
+                item["platform"],
             )
             store.register_session(**item, now=now)
             if key not in existing:
@@ -109,7 +115,10 @@ class SessionImporter:
             ("context", self.context),
             ("context.provider", getattr(self.context, "provider", None)),
             ("context.core_lifecycle", getattr(self.context, "core_lifecycle", None)),
-            ("context.platform_manager", getattr(self.context, "platform_manager", None)),
+            (
+                "context.platform_manager",
+                getattr(self.context, "platform_manager", None),
+            ),
         ):
             if owner is None:
                 continue
@@ -126,7 +135,9 @@ class SessionImporter:
                 if manager is None or id(manager) in seen:
                     continue
                 seen.add(id(manager))
-                result.append((label if not attribute else f"{label}.{attribute}", manager))
+                result.append(
+                    (label if not attribute else f"{label}.{attribute}", manager)
+                )
         return result
 
     async def _collect_manager(
@@ -140,7 +151,11 @@ class SessionImporter:
                 continue
             before = len(sessions)
             try:
-                self._collect_value(getattr(manager, attribute, None), sessions)
+                self._collect_value(
+                    getattr(manager, attribute, None),
+                    sessions,
+                    visited=set(),
+                )
             except Exception as exc:
                 self._record(
                     f"{label}.{attribute}",
@@ -159,7 +174,7 @@ class SessionImporter:
                 value = method()
                 if inspect.isawaitable(value):
                     value = await value
-                self._collect_value(value, sessions)
+                self._collect_value(value, sessions, visited=set())
             except Exception as exc:
                 self._record(f"{label}.{name}()", "error", f"调用失败：{exc}", 0)
             else:
@@ -171,15 +186,27 @@ class SessionImporter:
         sessions: dict[str, dict[str, str]],
         *,
         label: str = "",
+        visited: set[int] | None = None,
+        depth: int = 0,
     ) -> None:
-        if value is None:
+        if value is None or depth > MAX_TRAVERSAL_DEPTH:
             return
         if isinstance(value, str):
             self._add_umo(value, sessions, label=label)
             return
+        if isinstance(value, (bytes, bytearray, bool, int, float, complex)):
+            return
+        if visited is None:
+            visited = set()
+        identity = id(value)
+        if identity in visited:
+            return
+        visited.add(identity)
         if isinstance(value, dict):
             display = str(
-                _first(value, ("display_name", "group_name", "nickname", "remark", "card"))
+                _first(
+                    value, ("display_name", "group_name", "nickname", "remark", "card")
+                )
                 or label
             )
             for key in (
@@ -190,22 +217,45 @@ class SessionImporter:
                 "conversation_id",
                 "key",
             ):
-                self._collect_value(value.get(key), sessions, label=display)
+                self._collect_value(
+                    value.get(key),
+                    sessions,
+                    label=display,
+                    visited=visited,
+                    depth=depth + 1,
+                )
             self._add_parts(
                 platform=_first(value, ("platform", "platform_id", "platform_name")),
                 chat_type=_first(value, ("chat_type", "type", "message_type")),
-                group_id=_first(value, ("group_id", "groupid", "room_id", "channel_id")),
+                group_id=_first(
+                    value, ("group_id", "groupid", "room_id", "channel_id")
+                ),
                 user_id=_first(value, ("user_id", "sender_id", "userid", "friend_id")),
                 label=display,
                 sessions=sessions,
             )
             for key, item in value.items():
-                self._collect_value(str(key), sessions)
-                self._collect_value(item, sessions)
+                self._collect_value(
+                    str(key),
+                    sessions,
+                    visited=visited,
+                    depth=depth + 1,
+                )
+                self._collect_value(
+                    item,
+                    sessions,
+                    visited=visited,
+                    depth=depth + 1,
+                )
             return
         if isinstance(value, (list, tuple, set)):
             for item in value:
-                self._collect_value(item, sessions)
+                self._collect_value(
+                    item,
+                    sessions,
+                    visited=visited,
+                    depth=depth + 1,
+                )
             return
         data = {
             name: getattr(value, name, None)
@@ -237,7 +287,12 @@ class SessionImporter:
                 "card",
             )
         }
-        self._collect_value(data, sessions)
+        self._collect_value(
+            data,
+            sessions,
+            visited=visited,
+            depth=depth + 1,
+        )
 
     def _add_parts(
         self,
@@ -257,7 +312,14 @@ class SessionImporter:
         elif user_id and (
             not type_text
             or type_text
-            in {"private", "friend", "person", "user", "privatemessage", "friendmessage"}
+            in {
+                "private",
+                "friend",
+                "person",
+                "user",
+                "privatemessage",
+                "friendmessage",
+            }
         ):
             target = str(user_id).strip()
             message_type = "FriendMessage"
@@ -295,6 +357,7 @@ class SessionImporter:
             parsed["chat_type"],
             parsed["session_id"],
             text,
+            parsed["platform"],
         )
         item = {
             "umo": canonical_session_umo(

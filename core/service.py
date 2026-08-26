@@ -13,7 +13,6 @@ from .client import AuthExpiredError, ElectricityClient, ElectricityClientError
 from .models import Reading, RoomRef, display_decimal
 from .storage import ElectricityStore
 
-
 SendCallback = Callable[[str, str], Awaitable[bool]]
 
 
@@ -176,7 +175,14 @@ class ElectricityMonitorService:
                         subscription["id"],
                         last_error=message,
                     )
-                await self.handle_auth_expired(message)
+                await self.handle_auth_expired(
+                    message,
+                    credential_version=getattr(
+                        exc,
+                        "credential_version",
+                        None,
+                    ),
+                )
                 report["errors"].append(message)
                 break
             except Exception as exc:
@@ -196,9 +202,7 @@ class ElectricityMonitorService:
                     ),
                     now=now,
                 )
-                report["errors"].append(
-                    f"{room_subscriptions[0]['alias']}：{message}"
-                )
+                report["errors"].append(f"{room_subscriptions[0]['alias']}：{message}")
                 continue
 
             report["queried_rooms"] += 1
@@ -223,8 +227,7 @@ class ElectricityMonitorService:
                         "umo": subscription["umo"],
                         "alias": subscription["alias"],
                         "room_key": room_key,
-                        "room_name": reading.room_name
-                        or room.display_name,
+                        "room_name": reading.room_name or room.display_name,
                         "value": display_decimal(reading.value),
                         "balance": (
                             display_decimal(reading.balance)
@@ -257,10 +260,11 @@ class ElectricityMonitorService:
                 )
             return False
         legacy_unconfirmed_alert = (
-            subscription["alerted"]
-            and int(subscription.get("last_alert_at") or 0) <= 0
+            subscription["alerted"] and int(subscription.get("last_alert_at") or 0) <= 0
         )
-        if (subscription["alerted"] and not legacy_unconfirmed_alert) or not send_alerts:
+        if (
+            subscription["alerted"] and not legacy_unconfirmed_alert
+        ) or not send_alerts:
             return False
         text = (
             "电量提醒\n"
@@ -295,7 +299,17 @@ class ElectricityMonitorService:
         )
         return False
 
-    async def handle_auth_expired(self, message: str) -> None:
+    async def handle_auth_expired(
+        self,
+        message: str,
+        *,
+        credential_version: int | None = None,
+    ) -> bool:
+        if (
+            credential_version is not None
+            and credential_version != self.client.credential_version
+        ):
+            return False
         current = self.store.auth_snapshot()
         if current["state"] != "expired":
             self.store.add_diagnostic(
@@ -305,6 +319,7 @@ class ElectricityMonitorService:
             )
         self.store.set_auth_state("expired", message)
         await self.notify_auth_expired()
+        return True
 
     async def notify_auth_expired(self) -> bool:
         auth = self.store.auth_snapshot()
@@ -341,6 +356,32 @@ class ElectricityMonitorService:
     def mark_credentials_verified(self) -> None:
         self.store.set_auth_state("valid")
         self.store.set_setting("auth_notice_missing_logged", "0")
+
+    async def replace_credentials(
+        self,
+        shiro_jid: str,
+        ym_id: str,
+        *,
+        verified: bool,
+        error: str = "",
+    ) -> None:
+        """Replace credentials only after active room scans have finished."""
+
+        async with self._scan_lock:
+            self.client.set_credentials(shiro_jid, ym_id)
+            if verified:
+                self.mark_credentials_verified()
+            else:
+                self.store.set_auth_state("unknown", error)
+                self.store.mark_auth_notice_sent(False)
+
+    async def clear_credentials(self) -> None:
+        """Clear credentials without racing an in-flight room scan."""
+
+        async with self._scan_lock:
+            self.client.clear_credentials()
+            self.store.set_auth_state("unconfigured", "")
+            self.store.mark_auth_notice_sent(False)
 
     async def send_test_notification(self, target: str) -> bool:
         return bool(

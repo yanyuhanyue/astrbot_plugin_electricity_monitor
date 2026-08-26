@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import time
 import urllib.parse
@@ -11,12 +10,16 @@ from typing import Any
 
 from quart import request
 
-from .client import AuthExpiredError
+from .client import (
+    AuthExpiredError,
+    ElectricityApiError,
+    ElectricityClient,
+    ElectricityClientError,
+)
 from .models import RoomRef
 from .qr_auth import QrAuthorizationManager
 from .session_identity import parse_session_identity
 from .storage import RevisionConflict, dedupe_sessions
-
 
 PLUGIN_NAME = "astrbot_plugin_electricity_monitor"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}"
@@ -29,9 +32,7 @@ class PluginPageApi:
         config = getattr(plugin, "config", {}) or {}
         self.qr_auth = QrAuthorizationManager(
             plugin,
-            bind_host=str(
-                config.get("qr_callback_bind_host", "0.0.0.0")
-            ),
+            bind_host=str(config.get("qr_callback_bind_host", "0.0.0.0")),
             bind_port=int(config.get("qr_callback_port", 6190)),
         )
 
@@ -53,12 +54,27 @@ class PluginPageApi:
             ("locations/floors", self.floors, ["POST"], "读取楼层"),
             ("locations/rooms", self.rooms, ["POST"], "读取寝室"),
             ("subscriptions/save", self.save_subscription, ["POST"], "保存寝室订阅"),
-            ("subscriptions/delete", self.delete_subscription, ["POST"], "删除寝室订阅"),
+            (
+                "subscriptions/delete",
+                self.delete_subscription,
+                ["POST"],
+                "删除寝室订阅",
+            ),
             ("query/run", self.run_query, ["POST"], "立即查询寝室"),
             ("history", self.history, ["POST"], "读取电量历史"),
-            ("settings/admin-notice", self.save_admin_notice, ["POST"], "保存管理员通知目标"),
+            (
+                "settings/admin-notice",
+                self.save_admin_notice,
+                ["POST"],
+                "保存管理员通知目标",
+            ),
             ("notification/test", self.test_notification, ["POST"], "发送测试通知"),
-            ("notification/test-session", self.test_session_notification, ["POST"], "发送当前会话测试通知"),
+            (
+                "notification/test-session",
+                self.test_session_notification,
+                ["POST"],
+                "发送当前会话测试通知",
+            ),
         )
         for endpoint, handler, methods, description in routes:
             self.plugin.context.register_web_api(
@@ -84,7 +100,6 @@ class PluginPageApi:
         )
 
     async def import_sessions(self):
-        await self._require_dashboard_admin()
         result = await self.plugin.import_existing_sessions()
         repaired = int(result.get("repaired", 0))
         return self._ok(
@@ -99,41 +114,63 @@ class PluginPageApi:
         )
 
     async def save_credentials(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         mode = str(payload.get("mode", "") or "")
         if mode == "qr_preflight":
-            return self._ok(
-                self.qr_auth.preflight(self._qr_callback_public_base())
-            )
+            return self._ok(self.qr_auth.preflight(self._qr_callback_public_base()))
         if mode == "qr":
-            return self._ok(
-                await self.qr_auth.begin(self._qr_callback_public_base())
-            )
+            return self._ok(await self.qr_auth.begin(self._qr_callback_public_base()))
         shiro_jid = self._required(payload, "shiroJID")
         ym_id = str(payload.get("ymId", "") or "").strip()
-        self._client().set_credentials(shiro_jid, ym_id)
-        self._store().set_auth_state("unknown", "")
+        had_credentials = self._client().credential_status()["configured"]
+        candidate = self._client().temporary_client(shiro_jid, ym_id)
+        await candidate.initialize()
         try:
-            verification = await self._verify_login_state()
+            verification = await self._verify_client(candidate)
         except AuthExpiredError as exc:
-            await self._service().handle_auth_expired(str(exc))
-            raise
-        except Exception as exc:
-            self._store().set_auth_state("unknown", str(exc))
             self._store().add_diagnostic(
                 "auth",
-                f"登录态验证失败：{exc}",
-                level="warning" if not ym_id else "error",
+                f"候选登录态验证失败，未替换现有登录态：{exc}",
+                level="warning",
             )
-            if ym_id:
-                raise
+            raise
+        except ElectricityClientError as exc:
+            self._store().add_diagnostic(
+                "auth",
+                f"候选登录态暂未通过验证：{exc}",
+                level="warning",
+            )
+            if not had_credentials and not ym_id:
+                candidate_shiro, candidate_ym_id = candidate.credential_values()
+                await self._service().replace_credentials(
+                    candidate_shiro,
+                    candidate_ym_id,
+                    verified=False,
+                    error=str(exc),
+                )
+                return self._ok(
+                    {
+                        "message": (
+                            "shiroJID 已保存为待验证状态；当前接口暂时不可用，"
+                            "请保存寝室后再立即查询。"
+                        ),
+                        "saved": True,
+                        "verified": False,
+                        "area_count": 0,
+                        "verification": "none",
+                        "credentials": {
+                            **self._client().credential_status(),
+                            **self._store().auth_snapshot(),
+                        },
+                    }
+                )
             return self._ok(
                 {
                     "message": (
-                        "shiroJID 已保存；校区接口未能完成验证，"
-                        "请使用手动房间参数保存订阅并立即查询。"
+                        "候选登录态暂未通过验证，未替换现有登录态。"
+                        "请检查输入或待易校园服务恢复后重试。"
                     ),
+                    "saved": False,
                     "verified": False,
                     "area_count": 0,
                     "verification": "none",
@@ -143,7 +180,14 @@ class PluginPageApi:
                     },
                 }
             )
-        self._service().mark_credentials_verified()
+        finally:
+            await candidate.close()
+        candidate_shiro, candidate_ym_id = candidate.credential_values()
+        await self._service().replace_credentials(
+            candidate_shiro,
+            candidate_ym_id,
+            verified=True,
+        )
         return self._ok(
             {
                 "message": (
@@ -151,6 +195,7 @@ class PluginPageApi:
                     if verification["verification"] == "room"
                     else "登录态已保存并验证成功。"
                 ),
+                "saved": True,
                 "verified": True,
                 **verification,
                 "credentials": {
@@ -161,26 +206,24 @@ class PluginPageApi:
         )
 
     async def verify_credentials(self):
-        await self._require_dashboard_admin()
         payload = await request.get_json(silent=True)
         if isinstance(payload, dict) and payload.get("flow_id"):
             return self._ok(
-                await self.qr_auth.status(
-                    self._required(payload, "flow_id")
-                )
+                await self.qr_auth.status(self._required(payload, "flow_id"))
             )
-        self._store().set_auth_state("unknown", "")
         try:
             verification = await self._verify_login_state()
         except AuthExpiredError as exc:
-            await self._service().handle_auth_expired(str(exc))
+            await self._service().handle_auth_expired(
+                str(exc),
+                credential_version=exc.credential_version,
+            )
             raise
-        except Exception as exc:
-            self._store().set_auth_state("unknown", str(exc))
+        except ElectricityClientError as exc:
             self._store().add_diagnostic(
                 "auth",
                 f"登录态验证失败：{exc}",
-                level="error",
+                level="warning",
             )
             raise
         self._service().mark_credentials_verified()
@@ -196,19 +239,14 @@ class PluginPageApi:
         )
 
     async def clear_credentials(self):
-        await self._require_dashboard_admin()
         await self.qr_auth.cancel()
-        self._client().clear_credentials()
-        self._store().set_auth_state("unconfigured", "")
-        self._store().mark_auth_notice_sent(False)
+        await self._service().clear_credentials()
         return self._ok({"message": "登录态已清除。"})
 
     async def areas(self):
-        await self._require_dashboard_admin()
         return self._ok({"items": await self._client().query_areas()})
 
     async def buildings(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         return self._ok(
             {
@@ -219,7 +257,6 @@ class PluginPageApi:
         )
 
     async def floors(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         return self._ok(
             {
@@ -231,7 +268,6 @@ class PluginPageApi:
         )
 
     async def rooms(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         return self._ok(
             {
@@ -244,7 +280,6 @@ class PluginPageApi:
         )
 
     async def save_subscription(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         subscription_id = payload.get("subscription_id")
         saved, revision = self._store().save_subscription(
@@ -274,7 +309,6 @@ class PluginPageApi:
         )
 
     async def delete_subscription(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         revision = self._store().delete_subscription(
             int(self._required(payload, "subscription_id")),
@@ -284,7 +318,6 @@ class PluginPageApi:
         return self._ok({"message": "寝室订阅已删除。", "revision": revision})
 
     async def run_query(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         subscription_id = int(self._required(payload, "subscription_id"))
         subscription = self._store().get_subscription(subscription_id)
@@ -313,7 +346,6 @@ class PluginPageApi:
         )
 
     async def save_admin_notice(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         umo = str(payload.get("umo", "") or "").strip()
         if umo:
@@ -326,7 +358,6 @@ class PluginPageApi:
         return self._ok({"message": "管理员通知目标已保存。"})
 
     async def test_notification(self):
-        await self._require_dashboard_admin()
         target = self._store().get_setting("admin_notice_umo", "")
         if not target:
             raise ValueError("请先选择管理员私聊通知目标。")
@@ -336,7 +367,6 @@ class PluginPageApi:
         return self._ok({"message": "测试通知已发送。"})
 
     async def test_session_notification(self):
-        await self._require_dashboard_admin()
         payload = await self._json_payload()
         target = self._known_umo(payload)
         success = await self._service().send_test_notification(target)
@@ -345,24 +375,31 @@ class PluginPageApi:
         return self._ok({"message": "当前会话测试通知已发送。"})
 
     async def _verify_login_state(self) -> dict[str, Any]:
+        return await self._verify_client(self._client())
+
+    async def _verify_client(
+        self,
+        client: ElectricityClient,
+    ) -> dict[str, Any]:
         subscriptions = self._store().list_subscriptions()
         errors = []
         for subscription in subscriptions[:3]:
-            report = await self._service().query_subscription(subscription["id"])
-            if report.get("items"):
+            try:
+                await client.query_surplus(RoomRef.from_dict(subscription["room"]))
+            except AuthExpiredError:
+                raise
+            except ElectricityClientError as exc:
+                errors.append(str(exc))
+                continue
+            else:
                 return {
                     "verification": "room",
                     "area_count": 0,
                     "subscription_id": subscription["id"],
                 }
-            errors.extend(str(item) for item in report.get("errors") or [])
-            if self._store().auth_snapshot()["state"] == "expired":
-                raise AuthExpiredError(
-                    errors[-1] if errors else "易校园登录态已过期。"
-                )
         if subscriptions and errors:
-            raise RuntimeError("；".join(errors))
-        areas = await self._client().verify_credentials()
+            raise ElectricityApiError("；".join(dict.fromkeys(errors)))
+        areas = await client.verify_credentials()
         return {
             "verification": "area",
             "area_count": len(areas),
@@ -394,6 +431,8 @@ class PluginPageApi:
                 return self._error(str(exc), 403)
             except AuthExpiredError as exc:
                 return self._error(str(exc), 401)
+            except ElectricityClientError as exc:
+                return self._error(str(exc), 502)
             except (ValueError, TypeError) as exc:
                 return self._error(str(exc), 400)
             except Exception as exc:
@@ -406,7 +445,7 @@ class PluginPageApi:
     async def _json_payload() -> dict[str, Any]:
         payload = await request.get_json(silent=True)
         if not isinstance(payload, dict):
-            raise ValueError("请求内容必须是对象。")
+            raise TypeError("请求内容必须是对象。")
         return payload
 
     @staticmethod
@@ -424,16 +463,6 @@ class PluginPageApi:
             raise ValueError("会话不存在，请先让机器人收到该会话消息。")
         return umo
 
-    async def _require_dashboard_admin(self) -> None:
-        checker = getattr(self.plugin, "is_dashboard_admin_request", None)
-        if not callable(checker):
-            return
-        allowed = checker(request)
-        if inspect.isawaitable(allowed):
-            allowed = await allowed
-        if not allowed:
-            raise PermissionError("WebUI 权限不足，只有管理员可以执行此操作。")
-
     def _qr_callback_public_base(self) -> str:
         configured = str(
             (getattr(self.plugin, "config", {}) or {}).get(
@@ -444,9 +473,11 @@ class PluginPageApi:
         ).strip()
         if configured:
             return configured
-        forwarded_host = str(
-            request.headers.get("X-Forwarded-Host", "") or ""
-        ).split(",", 1)[0].strip()
+        forwarded_host = (
+            str(request.headers.get("X-Forwarded-Host", "") or "")
+            .split(",", 1)[0]
+            .strip()
+        )
         raw_host = forwarded_host or str(getattr(request, "host", "") or "")
         parsed = urllib.parse.urlsplit(f"//{raw_host}")
         hostname = parsed.hostname or "127.0.0.1"

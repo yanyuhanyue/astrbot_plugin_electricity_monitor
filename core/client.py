@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -23,9 +26,39 @@ class ElectricityClientError(RuntimeError):
 class AuthExpiredError(ElectricityClientError):
     """The Yi Campus login state is missing or expired."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        credential_version: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.credential_version = credential_version
+
 
 class ElectricityApiError(ElectricityClientError):
     """The remote API returned an invalid or failed response."""
+
+
+class RequestCoordinator:
+    """Serialize every Yi Campus request made by one plugin instance."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._last_request_at = 0.0
+
+    @asynccontextmanager
+    async def slot(self, interval_seconds: float) -> AsyncIterator[None]:
+        async with self._lock:
+            wait = max(0.0, float(interval_seconds)) - (
+                time.monotonic() - self._last_request_at
+            )
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                yield
+            finally:
+                self._last_request_at = time.monotonic()
 
 
 class ElectricityClient:
@@ -41,6 +74,7 @@ class ElectricityClient:
         session: Any | None = None,
         initial_credentials: dict[str, str] | None = None,
         persist_credentials: bool = True,
+        request_coordinator: RequestCoordinator | None = None,
     ):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -50,13 +84,11 @@ class ElectricityClient:
         self._session = session
         self._owns_session = session is None
         self._persist_credentials = bool(persist_credentials)
-        self._request_lock = asyncio.Lock()
-        self._last_request_at = 0.0
+        self._request_coordinator = request_coordinator or RequestCoordinator()
+        self._credential_version = 0
         self._credentials = (
             {
-                "shiroJID": str(
-                    initial_credentials.get("shiroJID", "") or ""
-                ).strip(),
+                "shiroJID": str(initial_credentials.get("shiroJID", "") or "").strip(),
                 "ymId": str(initial_credentials.get("ymId", "") or "").strip(),
             }
             if initial_credentials is not None
@@ -83,21 +115,45 @@ class ElectricityClient:
             "ym_id_masked": _mask(ym_id),
         }
 
+    @property
+    def credential_version(self) -> int:
+        return self._credential_version
+
     def set_credentials(self, shiro_jid: str, ym_id: str) -> None:
         shiro = _normalize_shiro_jid(shiro_jid)
         account = str(ym_id or "").strip()
         if not shiro:
             raise ValueError("shiroJID 不能为空。")
-        self._credentials = {"shiroJID": shiro, "ymId": account}
-        if self._persist_credentials:
-            self._atomic_write_credentials()
+        self._commit_credentials({"shiroJID": shiro, "ymId": account})
 
     def clear_credentials(self) -> None:
-        self._credentials = {}
-        try:
+        if self._persist_credentials:
             self.credentials_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        self._credentials = {}
+        self._credential_version += 1
+
+    def credential_values(self) -> tuple[str, str]:
+        """Return a private snapshot for atomic hand-off inside the plugin."""
+
+        return (
+            str(self._credentials.get("shiroJID", "") or ""),
+            str(self._credentials.get("ymId", "") or ""),
+        )
+
+    def temporary_client(self, shiro_jid: str, ym_id: str = "") -> ElectricityClient:
+        """Create an isolated client that still shares global request pacing."""
+
+        return ElectricityClient(
+            self.data_dir,
+            request_interval=self.request_interval,
+            timeout_seconds=self.timeout_seconds,
+            initial_credentials={
+                "shiroJID": _normalize_shiro_jid(shiro_jid),
+                "ymId": str(ym_id or "").strip(),
+            },
+            persist_credentials=False,
+            request_coordinator=self._request_coordinator,
+        )
 
     async def verify_credentials(self) -> list[dict[str, str]]:
         return await self.query_areas()
@@ -129,33 +185,35 @@ class ElectricityClient:
                 timeout=timeout,
                 cookie_jar=cookie_jar,
             ) as session:
-                async with session.get(
-                    f"{self.APPLICATION_BASE}/app",
-                    headers=headers,
-                ) as response:
+                async with (
+                    self._request_coordinator.slot(self.request_interval),
+                    session.get(
+                        f"{self.APPLICATION_BASE}/app",
+                        headers=headers,
+                    ) as response,
+                ):
                     await response.read()
                     if response.status >= 400:
                         raise ElectricityApiError(
                             f"易校园会话初始化失败（HTTP {response.status}）。"
                         )
-                async with session.post(
-                    f"{self.APPLICATION_BASE}/app/login/getUser4Authorize",
-                    data={
-                        "code": code,
-                        "userId": "",
-                        "schoolCode": str(
-                            context.get("schoolCode", "") or ""
-                        ),
-                        "authType": str(
-                            context.get("authType", "2") or "2"
-                        ),
-                        "platform": str(context.get("platform", "") or ""),
-                    },
-                    headers={
-                        **headers,
-                        "X-Requested-With": "XMLHttpRequest",
-                    },
-                ) as response:
+                async with (
+                    self._request_coordinator.slot(self.request_interval),
+                    session.post(
+                        f"{self.APPLICATION_BASE}/app/login/getUser4Authorize",
+                        data={
+                            "code": code,
+                            "userId": "",
+                            "schoolCode": str(context.get("schoolCode", "") or ""),
+                            "authType": str(context.get("authType", "2") or "2"),
+                            "platform": str(context.get("platform", "") or ""),
+                        },
+                        headers={
+                            **headers,
+                            "X-Requested-With": "XMLHttpRequest",
+                        },
+                    ) as response,
+                ):
                     text = await response.text()
                     if response.status >= 400:
                         raise ElectricityApiError(
@@ -173,9 +231,7 @@ class ElectricityClient:
                         if isinstance(payload, dict)
                         else ""
                     )
-                    raise AuthExpiredError(
-                        message or "易校园拒绝了本次扫码授权。"
-                    )
+                    raise AuthExpiredError(message or "易校园拒绝了本次扫码授权。")
                 auth_data = payload.get("data")
                 ym_id = (
                     _first_text(auth_data, ("ymId", "id"))
@@ -187,9 +243,7 @@ class ElectricityClient:
                     response,
                 )
                 if not shiro_jid:
-                    raise AuthExpiredError(
-                        "扫码授权成功，但未建立 shiroJID 会话。"
-                    )
+                    raise AuthExpiredError("扫码授权成功，但未建立 shiroJID 会话。")
                 temporary = ElectricityClient(
                     self.data_dir,
                     request_interval=self.request_interval,
@@ -200,6 +254,7 @@ class ElectricityClient:
                         "ymId": ym_id,
                     },
                     persist_credentials=False,
+                    request_coordinator=self._request_coordinator,
                 )
                 errors = []
                 for subscription_id, room in rooms[:3]:
@@ -210,9 +265,10 @@ class ElectricityClient:
                     except ElectricityClientError as exc:
                         errors.append(str(exc))
                         continue
+                    current_shiro, current_ym_id = temporary.credential_values()
                     return {
-                        "shiro_jid": temporary._credentials["shiroJID"],
-                        "ym_id": ym_id,
+                        "shiro_jid": current_shiro,
+                        "ym_id": current_ym_id,
                         "verification": "room",
                         "subscription_id": subscription_id,
                     }
@@ -220,9 +276,10 @@ class ElectricityClient:
                     room_validation_error = "；".join(dict.fromkeys(errors))
                 else:
                     room_validation_error = ""
+                current_shiro, current_ym_id = temporary.credential_values()
                 result = {
-                    "shiro_jid": temporary._credentials["shiroJID"],
-                    "ym_id": ym_id,
+                    "shiro_jid": current_shiro,
+                    "ym_id": current_ym_id,
                     "verification": "authorization",
                 }
                 if room_validation_error:
@@ -344,34 +401,31 @@ class ElectricityClient:
         *,
         form_encoded: bool = False,
     ) -> dict[str, Any]:
-        shiro_jid = self._credentials.get("shiroJID", "")
-        ym_id = self._credentials.get("ymId", "")
-        if not shiro_jid:
-            raise AuthExpiredError("尚未配置易校园登录态。")
         if self._session is None:
             await self.initialize()
-        query = {
-            "platform": "YUNMA_APP",
-            **{key: str(value) for key, value in params.items()},
-        }
-        if ym_id:
-            query["ymId"] = ym_id
-        headers = {
-            "Cookie": f"shiroJID={shiro_jid}",
-            "User-Agent": "YUNMA_APP",
-            "Accept": "application/json",
-        }
-        response_shiro_jid = ""
-        async with self._request_lock:
-            wait = self.request_interval - (time.monotonic() - self._last_request_at)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            try:
-                request_data = (
-                    {"data": query}
-                    if form_encoded
-                    else {"params": query}
+        async with self._request_coordinator.slot(self.request_interval):
+            shiro_jid = self._credentials.get("shiroJID", "")
+            ym_id = self._credentials.get("ymId", "")
+            credential_version = self._credential_version
+            if not shiro_jid:
+                raise AuthExpiredError(
+                    "尚未配置易校园登录态。",
+                    credential_version=credential_version,
                 )
+            query = {
+                "platform": "YUNMA_APP",
+                **{key: str(value) for key, value in params.items()},
+            }
+            if ym_id:
+                query["ymId"] = ym_id
+            headers = {
+                "Cookie": f"shiroJID={shiro_jid}",
+                "User-Agent": "YUNMA_APP",
+                "Accept": "application/json",
+            }
+            response_shiro_jid = ""
+            try:
+                request_data = {"data": query} if form_encoded else {"params": query}
                 async with self._session.post(
                     f"{self.BASE_URL}/{endpoint}",
                     headers=headers,
@@ -382,6 +436,11 @@ class ElectricityClient:
                         response,
                         "shiroJID",
                     )
+                    if response.status in {401, 403}:
+                        raise AuthExpiredError(
+                            "易校园登录态已过期，请在插件管理页更新。",
+                            credential_version=credential_version,
+                        )
                     if response.status >= 500:
                         raise ElectricityApiError(
                             f"易校园服务暂时不可用（HTTP {response.status}）。"
@@ -401,29 +460,29 @@ class ElectricityClient:
                 raise ElectricityApiError(
                     f"易校园网络请求失败：{safe_message}"
                 ) from exc
-            finally:
-                self._last_request_at = time.monotonic()
-        try:
-            payload = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ElectricityApiError("易校园返回了无法解析的数据。") from exc
-        if not isinstance(payload, dict):
-            raise ElectricityApiError("易校园返回格式不是对象。")
-        if payload.get("success") is True:
-            self._adopt_refreshed_cookie(
-                response_shiro_jid,
-                request_shiro_jid=shiro_jid,
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ElectricityApiError("易校园返回了无法解析的数据。") from exc
+            if not isinstance(payload, dict):
+                raise ElectricityApiError("易校园返回格式不是对象。")
+            if payload.get("success") is True:
+                self._adopt_refreshed_cookie(
+                    response_shiro_jid,
+                    request_shiro_jid=shiro_jid,
+                )
+                return payload
+            status_code = payload.get("statusCode")
+            message = str(payload.get("message", "") or "").strip()
+            if str(status_code) == "204" or "重新登录" in message:
+                raise AuthExpiredError(
+                    "易校园登录态已过期，请在插件管理页更新。",
+                    credential_version=credential_version,
+                )
+            detail = message or (
+                f"状态码 {status_code}" if status_code is not None else "未知错误"
             )
-            return payload
-        status_code = payload.get("statusCode")
-        message = str(payload.get("message", "") or "").strip()
-        if str(status_code) == "204" or "重新登录" in message:
-            raise AuthExpiredError("易校园登录态已过期，请在插件管理页更新。")
-        detail = (
-            message
-            or (f"状态码 {status_code}" if status_code is not None else "未知错误")
-        )
-        raise ElectricityApiError(f"易校园接口调用失败：{detail}")
+            raise ElectricityApiError(f"易校园接口调用失败：{detail}")
 
     def _adopt_refreshed_cookie(
         self,
@@ -436,10 +495,21 @@ class ElectricityClient:
             return False
         if self._credentials.get("shiroJID", "") != request_shiro_jid:
             return False
-        self._credentials["shiroJID"] = refreshed
-        if self._persist_credentials:
-            self._atomic_write_credentials()
+        updated = dict(self._credentials)
+        updated["shiroJID"] = refreshed
+        self._commit_credentials(updated)
         return True
+
+    def _commit_credentials(self, values: dict[str, str]) -> None:
+        previous = self._credentials
+        self._credentials = values
+        try:
+            if self._persist_credentials:
+                self._atomic_write_credentials()
+        except OSError:
+            self._credentials = previous
+            raise
+        self._credential_version += 1
 
     def _load_credentials(self) -> dict[str, str]:
         if not self.credentials_path.exists():
@@ -457,11 +527,26 @@ class ElectricityClient:
 
     def _atomic_write_credentials(self) -> None:
         text = json.dumps(self._credentials, ensure_ascii=False, indent=2)
-        temp_path = self.credentials_path.with_name(
-            f"{self.credentials_path.name}.tmp"
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=f".{self.credentials_path.name}.",
+            suffix=".tmp",
+            dir=self.data_dir,
         )
-        temp_path.write_text(text, encoding="utf-8")
-        temp_path.replace(self.credentials_path)
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                descriptor = -1
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, self.credentials_path)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             os.chmod(self.credentials_path, 0o600)
         except OSError:

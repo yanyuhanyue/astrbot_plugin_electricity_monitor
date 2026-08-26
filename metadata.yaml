@@ -1,7 +1,7 @@
 name: astrbot_plugin_electricity_monitor
 display_name: 易校园电费监控
 desc: 监控易校园寝室剩余电量，支持多会话、多寝室和低电量提醒。
-version: v1.5.1
+version: v1.5.2
 author: 烟雨寒月
-repo: ""
+repo: "https://github.com/yanyuhanyue/astrbot_plugin_electricity_monitor"
 astrbot_version: ">=4.26.7"
