@@ -176,6 +176,12 @@ class ElectricityClient:
                     raise AuthExpiredError(
                         message or "易校园拒绝了本次扫码授权。"
                     )
+                auth_data = payload.get("data")
+                ym_id = (
+                    _first_text(auth_data, ("ymId", "id"))
+                    if isinstance(auth_data, dict)
+                    else ""
+                )
                 shiro_jid = _authorization_shiro_jid(
                     cookie_jar,
                     response,
@@ -191,7 +197,7 @@ class ElectricityClient:
                     session=session,
                     initial_credentials={
                         "shiroJID": shiro_jid,
-                        "ymId": "",
+                        "ymId": ym_id,
                     },
                     persist_credentials=False,
                 )
@@ -206,15 +212,22 @@ class ElectricityClient:
                         continue
                     return {
                         "shiro_jid": temporary._credentials["shiroJID"],
+                        "ym_id": ym_id,
                         "verification": "room",
                         "subscription_id": subscription_id,
                     }
                 if rooms and errors:
-                    raise ElectricityApiError("；".join(errors))
-                return {
+                    room_validation_error = "；".join(dict.fromkeys(errors))
+                else:
+                    room_validation_error = ""
+                result = {
                     "shiro_jid": temporary._credentials["shiroJID"],
+                    "ym_id": ym_id,
                     "verification": "authorization",
                 }
+                if room_validation_error:
+                    result["room_validation_error"] = room_validation_error
+                return result
         except asyncio.TimeoutError as exc:
             raise ElectricityApiError("易校园扫码授权请求超时。") from exc
         except aiohttp.ClientError as exc:
@@ -281,18 +294,27 @@ class ElectricityClient:
         *,
         captured_at: int | None = None,
     ) -> Reading:
-        payload = await self._request(
-            "queryRoomSurplus",
-            {
-                "areaId": room.area_id,
-                "buildingCode": room.building_code,
-                "floorCode": room.floor_code,
-                "roomCode": room.room_code,
-            },
-        )
+        params = {
+            "areaId": room.area_id,
+            "buildingCode": room.building_code,
+            "floorCode": room.floor_code,
+            "roomCode": room.room_code,
+        }
+        try:
+            payload = await self._request("queryRoomSurplus", params)
+        except ElectricityApiError as exc:
+            if not _is_isims_endpoint_mismatch(exc):
+                raise
+            payload = await self._request(
+                "queryISIMSRoomSurplus",
+                params,
+                form_encoded=True,
+            )
         data = payload.get("data")
         if not isinstance(data, dict):
             raise ElectricityApiError("电费接口响应缺少 data 对象。")
+        if isinstance(data.get("surplusList"), list):
+            return _isims_reading(room, data, captured_at=captured_at)
         reading_value = data.get("surplus", data.get("amount"))
         if reading_value is None:
             raise ElectricityApiError("电费接口响应缺少 surplus/amount 字段。")
@@ -319,6 +341,8 @@ class ElectricityClient:
         self,
         endpoint: str,
         params: dict[str, Any],
+        *,
+        form_encoded: bool = False,
     ) -> dict[str, Any]:
         shiro_jid = self._credentials.get("shiroJID", "")
         ym_id = self._credentials.get("ymId", "")
@@ -343,10 +367,15 @@ class ElectricityClient:
             if wait > 0:
                 await asyncio.sleep(wait)
             try:
+                request_data = (
+                    {"data": query}
+                    if form_encoded
+                    else {"params": query}
+                )
                 async with self._session.post(
                     f"{self.BASE_URL}/{endpoint}",
-                    params=query,
                     headers=headers,
+                    **request_data,
                 ) as response:
                     text = await response.text()
                     response_shiro_jid = _response_cookie(
@@ -437,6 +466,81 @@ class ElectricityClient:
             os.chmod(self.credentials_path, 0o600)
         except OSError:
             pass
+
+
+def _is_isims_endpoint_mismatch(exc: ElectricityApiError) -> bool:
+    message = str(exc)
+    return any(
+        marker in message
+        for marker in (
+            "房间信息不存在",
+            "房间不存在",
+        )
+    )
+
+
+def _isims_reading(
+    room: RoomRef,
+    data: dict[str, Any],
+    *,
+    captured_at: int | None,
+) -> Reading:
+    raw_meters = data.get("surplusList")
+    meters = [item for item in raw_meters if isinstance(item, dict)]
+    meter = next(
+        (
+            item
+            for item in meters
+            if "电" in str(item.get("mdname", "") or "")
+            and _first_value(item, ("surplus", "totalSurplus")) is not None
+        ),
+        None,
+    )
+    if meter is None:
+        meter = next(
+            (
+                item
+                for item in meters
+                if _first_value(item, ("surplus", "totalSurplus")) is not None
+            ),
+            {},
+        )
+    reading_value = _first_value(data, ("soc",))
+    if reading_value is None:
+        reading_value = _first_value(meter, ("surplus", "totalSurplus"))
+    if reading_value is None:
+        raise ElectricityApiError(
+            "ISIMS 电费接口响应缺少 soc/surplus/totalSurplus 字段。"
+        )
+    try:
+        value = decimal_value(reading_value, field="剩余电量")
+    except ValueError as exc:
+        raise ElectricityApiError(str(exc)) from exc
+    balance_value = _first_value(data, ("totalSocAmount", "amount"))
+    if balance_value is None:
+        balance_value = _first_value(meter, ("amount",))
+    balance = None
+    if balance_value is not None:
+        try:
+            balance = decimal_value(balance_value, field="余额")
+        except ValueError:
+            pass
+    room_name = str(data.get("displayRoomName", "") or room.room_name).strip()
+    return Reading(
+        room_key=room.key,
+        value=value,
+        balance=balance,
+        room_name=room_name,
+        captured_at=int(captured_at if captured_at is not None else time.time()),
+    )
+
+
+def _first_value(data: dict[str, Any], fields: tuple[str, ...]) -> Any | None:
+    for field in fields:
+        value = data.get(field)
+        if value is not None and str(value).strip():
+            return value
+    return None
 
 
 def _location_rows(

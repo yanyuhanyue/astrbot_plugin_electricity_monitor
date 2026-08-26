@@ -318,13 +318,27 @@ class QrAuthorizationManager:
                 rooms=rooms,
                 callback_context=context,
             )
-            self.plugin.client.set_credentials(result["shiro_jid"], "")
-            self.plugin.service.mark_credentials_verified()
-            self.plugin.store.add_diagnostic(
-                "auth",
-                "扫码登录成功，新的易校园登录态已通过验证。",
-                level="info",
+            self.plugin.client.set_credentials(
+                result["shiro_jid"],
+                str(result.get("ym_id", "") or ""),
             )
+            self.plugin.service.mark_credentials_verified()
+            room_validation_error = str(
+                result.get("room_validation_error", "") or ""
+            ).strip()
+            if room_validation_error:
+                self.plugin.store.add_diagnostic(
+                    "auth",
+                    "扫码登录成功，但现有寝室暂未通过查询验证："
+                    f"{room_validation_error}",
+                    level="warning",
+                )
+            else:
+                self.plugin.store.add_diagnostic(
+                    "auth",
+                    "扫码登录成功，新的易校园登录态已通过验证。",
+                    level="info",
+                )
             async with self._lock:
                 if not self._flow or self._flow.token != token:
                     return
@@ -336,7 +350,12 @@ class QrAuthorizationManager:
                 self._flow.result = (
                     "扫码登录成功，已通过已有寝室查询验证。"
                     if result["verification"] == "room"
-                    else "扫码登录成功，官方授权会话已建立。"
+                    else (
+                        "扫码登录成功，官方授权会话已建立；"
+                        "现有寝室暂未通过查询验证，请稍后立即查询。"
+                        if room_validation_error
+                        else "扫码登录成功，官方授权会话已建立。"
+                    )
                 )
         except asyncio.CancelledError:
             raise
