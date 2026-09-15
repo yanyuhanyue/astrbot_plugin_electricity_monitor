@@ -11,7 +11,7 @@ from typing import Any
 
 from .client import AuthExpiredError, ElectricityClient, ElectricityClientError
 from .models import Reading, RoomRef, display_decimal
-from .storage import ElectricityStore
+from .storage import ElectricityStore, RevisionConflict
 
 SendCallback = Callable[[str, str], Awaitable[bool]]
 
@@ -69,6 +69,10 @@ class ElectricityMonitorService:
             await asyncio.sleep(self.scheduler_tick_seconds)
 
     async def scan_due(self, *, now: int | None = None) -> dict[str, Any]:
+        async with self._scan_lock:
+            return await self._scan_due_locked(now=now)
+
+    async def _scan_due_locked(self, *, now: int | None = None) -> dict[str, Any]:
         timestamp = int(now if now is not None else time.time())
         auth = self.store.auth_snapshot()
         if auth["state"] == "unconfigured":
@@ -94,12 +98,9 @@ class ElectricityMonitorService:
                 "alerts": 0,
                 "errors": [],
             }
-        async with self._scan_lock:
-            return await self._query_subscriptions(
-                subscriptions,
-                now=timestamp,
-                send_alerts=True,
-            )
+        return await self._query_subscriptions(
+            subscriptions, now=timestamp, send_alerts=True
+        )
 
     async def query_for_session(
         self,
@@ -152,10 +153,6 @@ class ElectricityMonitorService:
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for subscription in subscriptions:
             grouped[subscription["room_key"]].append(subscription)
-            self.store.update_runtime(
-                subscription["id"],
-                last_scan_at=now,
-            )
 
         report: dict[str, Any] = {
             "queried_rooms": 0,
@@ -165,12 +162,25 @@ class ElectricityMonitorService:
             "errors": [],
         }
         for room_key, room_subscriptions in grouped.items():
+            room_subscriptions = [
+                current
+                for sub in room_subscriptions
+                if (current := self._current_subscription(sub)) is not None
+                and (current["enabled"] or not send_alerts)
+            ]
+            if not room_subscriptions:
+                continue
+            if send_alerts:
+                for subscription in room_subscriptions:
+                    self.store.update_runtime(subscription["id"], last_scan_at=now)
             room = RoomRef.from_dict(room_subscriptions[0]["room"])
             try:
                 reading = await self.client.query_surplus(room, captured_at=now)
             except AuthExpiredError as exc:
                 message = str(exc)
                 for subscription in subscriptions:
+                    if self._current_subscription(subscription) is None:
+                        continue
                     self.store.update_runtime(
                         subscription["id"],
                         last_error=message,
@@ -188,6 +198,8 @@ class ElectricityMonitorService:
             except Exception as exc:
                 message = str(exc)
                 for subscription in room_subscriptions:
+                    if self._current_subscription(subscription) is None:
+                        continue
                     self.store.update_runtime(
                         subscription["id"],
                         last_error=message,
@@ -209,6 +221,9 @@ class ElectricityMonitorService:
             self.store.save_reading(reading)
             self.store.set_auth_state("valid")
             for subscription in room_subscriptions:
+                subscription = self._current_subscription(subscription)
+                if subscription is None:
+                    continue
                 self.store.update_runtime(
                     subscription["id"],
                     last_success_at=now,
@@ -242,6 +257,12 @@ class ElectricityMonitorService:
                 )
         return report
 
+    def _current_subscription(self, snapshot: dict[str, Any]) -> dict[str, Any] | None:
+        current = self.store.get_subscription(snapshot["id"])
+        if current is None or current["config_version"] != snapshot["config_version"]:
+            return None
+        return current
+
     async def _apply_threshold(
         self,
         subscription: dict[str, Any],
@@ -250,6 +271,9 @@ class ElectricityMonitorService:
         send_alerts: bool,
         now: int,
     ) -> bool:
+        subscription = self._current_subscription(subscription)
+        if subscription is None or not subscription["enabled"]:
+            return False
         threshold = Decimal(subscription["threshold"])
         if reading.value > threshold:
             if subscription["alerted"]:
@@ -280,6 +304,9 @@ class ElectricityMonitorService:
             error = str(exc)
         else:
             error = "" if success else "消息发送返回失败"
+        # Delivery may yield while an administrator changes or deletes the room.
+        if self._current_subscription(subscription) is None:
+            return success
         if success:
             self.store.set_alerted(subscription["id"], True)
             self.store.update_runtime(
@@ -353,7 +380,19 @@ class ElectricityMonitorService:
             self.store.mark_auth_notice_sent(True)
         return success
 
-    def mark_credentials_verified(self) -> None:
+    def check_credential_generation(self, expected_generation: int | None) -> None:
+        if (
+            expected_generation is not None
+            and expected_generation != self.client.credential_generation
+        ):
+            raise RevisionConflict(
+                "登录态已被更新或清除，本次旧请求已取消，请刷新页面。"
+            )
+
+    def mark_credentials_verified(
+        self, *, expected_generation: int | None = None
+    ) -> None:
+        self.check_credential_generation(expected_generation)
         self.store.set_auth_state("valid")
         self.store.set_setting("auth_notice_missing_logged", "0")
 
@@ -364,10 +403,12 @@ class ElectricityMonitorService:
         *,
         verified: bool,
         error: str = "",
+        expected_generation: int | None = None,
     ) -> None:
         """Replace credentials only after active room scans have finished."""
 
         async with self._scan_lock:
+            self.check_credential_generation(expected_generation)
             self.client.set_credentials(shiro_jid, ym_id)
             if verified:
                 self.mark_credentials_verified()

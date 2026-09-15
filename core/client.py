@@ -86,6 +86,7 @@ class ElectricityClient:
         self._persist_credentials = bool(persist_credentials)
         self._request_coordinator = request_coordinator or RequestCoordinator()
         self._credential_version = 0
+        self._credential_generation = 0
         self._credentials = (
             {
                 "shiroJID": str(initial_credentials.get("shiroJID", "") or "").strip(),
@@ -98,7 +99,9 @@ class ElectricityClient:
     async def initialize(self) -> None:
         if self._session is None:
             timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
-            self._session = aiohttp.ClientSession(timeout=timeout)
+            self._session = aiohttp.ClientSession(
+                timeout=timeout, cookie_jar=aiohttp.DummyCookieJar()
+            )
 
     async def close(self) -> None:
         if self._owns_session and self._session is not None:
@@ -119,18 +122,25 @@ class ElectricityClient:
     def credential_version(self) -> int:
         return self._credential_version
 
+    @property
+    def credential_generation(self) -> int:
+        """Explicit replacement/clear generation; cookie renewal does not change it."""
+        return self._credential_generation
+
     def set_credentials(self, shiro_jid: str, ym_id: str) -> None:
         shiro = _normalize_shiro_jid(shiro_jid)
         account = str(ym_id or "").strip()
         if not shiro:
             raise ValueError("shiroJID 不能为空。")
         self._commit_credentials({"shiroJID": shiro, "ymId": account})
+        self._credential_generation += 1
 
     def clear_credentials(self) -> None:
         if self._persist_credentials:
             self.credentials_path.unlink(missing_ok=True)
         self._credentials = {}
         self._credential_version += 1
+        self._credential_generation += 1
 
     def credential_values(self) -> tuple[str, str]:
         """Return a private snapshot for atomic hand-off inside the plugin."""
@@ -429,6 +439,7 @@ class ElectricityClient:
                 async with self._session.post(
                     f"{self.BASE_URL}/{endpoint}",
                     headers=headers,
+                    cookies={"shiroJID": shiro_jid},
                     **request_data,
                 ) as response:
                     text = await response.text()

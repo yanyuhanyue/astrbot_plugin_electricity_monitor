@@ -28,7 +28,7 @@ PLUGIN_NAME = "astrbot_plugin_electricity_monitor"
     PLUGIN_NAME,
     "烟雨寒月",
     "监控易校园寝室剩余电量，支持多会话、多寝室和低电量提醒。",
-    "1.5.2",
+    "1.5.3",
 )
 class ElectricityMonitorPlugin(Star):
     def __init__(

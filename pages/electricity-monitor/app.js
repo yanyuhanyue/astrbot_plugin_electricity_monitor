@@ -8,11 +8,13 @@
     subscriptions: [],
     selectedUmo: "",
     editingRoom: null,
+    locationRequestVersion: 0,
     quickHistoryToken: 0,
     qrLoginFlowId: "",
     qrLoginPollTimer: null,
     qrLoginPolling: false,
     qrLoginPollFailures: 0,
+    qrLoginGeneration: 0,
   };
   const $ = (selector) => document.querySelector(selector);
 
@@ -266,6 +268,7 @@
   }
 
   function resetEditor() {
+    state.locationRequestVersion += 1;
     $("#editorTitle").textContent = "新增寝室";
     $("#subscriptionId").value = "";
     $("#alias").value = "";
@@ -327,9 +330,11 @@
   }
 
   async function refreshLocationChoices(room) {
+    const version = ++state.locationRequestVersion;
     if (!room || $("#manualRoomEnabled").checked) return;
     try {
       const areas = await apiPost("locations/areas");
+      if (version !== state.locationRequestVersion) return;
       fillSelectWithSelection(
         $("#areaSelect"),
         areas.items,
@@ -338,6 +343,7 @@
         room.area_name || room.area_id,
       );
       const buildings = await apiPost("locations/buildings", { area_id: room.area_id });
+      if (version !== state.locationRequestVersion) return;
       fillSelectWithSelection(
         $("#buildingSelect"),
         buildings.items,
@@ -349,6 +355,7 @@
         area_id: room.area_id,
         building_code: room.building_code,
       });
+      if (version !== state.locationRequestVersion) return;
       fillSelectWithSelection(
         $("#floorSelect"),
         floors.items,
@@ -361,6 +368,7 @@
         building_code: room.building_code,
         floor_code: room.floor_code,
       });
+      if (version !== state.locationRequestVersion) return;
       fillSelectWithSelection(
         $("#roomSelect"),
         rooms.items,
@@ -370,12 +378,14 @@
       );
       $("#roomHint").textContent = "已加载当前位置的同级选项，可重新选择楼层或房间。";
     } catch (error) {
+      if (version !== state.locationRequestVersion) return;
       $("#roomHint").textContent = "当前位置已保留；同级选项加载失败，可点击“加载校区”重新选择。";
       toast(error.message || String(error), "error");
     }
   }
 
   function updateRoomInputMode() {
+    state.locationRequestVersion += 1;
     const manual = $("#manualRoomEnabled").checked;
     if (manual) $("#manualDetails").open = true;
     for (const id of [
@@ -457,7 +467,9 @@
   }
 
   async function loadAreas() {
+    const version = ++state.locationRequestVersion;
     const data = await apiPost("locations/areas");
+    if (version !== state.locationRequestVersion) return;
     fillSelect($("#areaSelect"), data.items, "请选择校区");
     fillSelect($("#buildingSelect"), [], "请先选择校区");
     fillSelect($("#floorSelect"), [], "请先选择楼栋");
@@ -467,9 +479,14 @@
   }
 
   async function loadBuildings() {
-    if (!$("#areaSelect").value) return;
+    const version = ++state.locationRequestVersion;
     state.editingRoom = null;
+    fillSelect($("#buildingSelect"), [], "请先选择校区");
+    fillSelect($("#floorSelect"), [], "请先选择楼栋");
+    fillSelect($("#roomSelect"), [], "请先选择楼层");
+    if (!$("#areaSelect").value) return;
     const data = await apiPost("locations/buildings", { area_id: $("#areaSelect").value });
+    if (version !== state.locationRequestVersion) return;
     fillSelect(
       $("#buildingSelect"),
       data.items,
@@ -483,12 +500,16 @@
   }
 
   async function loadFloors() {
-    if (!$("#buildingSelect").value) return;
+    const version = ++state.locationRequestVersion;
     state.editingRoom = null;
+    fillSelect($("#floorSelect"), [], "请先选择楼栋");
+    fillSelect($("#roomSelect"), [], "请先选择楼层");
+    if (!$("#buildingSelect").value) return;
     const data = await apiPost("locations/floors", {
       area_id: $("#areaSelect").value,
       building_code: $("#buildingSelect").value,
     });
+    if (version !== state.locationRequestVersion) return;
     fillSelect(
       $("#floorSelect"),
       data.items,
@@ -501,13 +522,16 @@
   }
 
   async function loadRooms() {
-    if (!$("#floorSelect").value) return;
+    const version = ++state.locationRequestVersion;
     state.editingRoom = null;
+    fillSelect($("#roomSelect"), [], "请先选择楼层");
+    if (!$("#floorSelect").value) return;
     const data = await apiPost("locations/rooms", {
       area_id: $("#areaSelect").value,
       building_code: $("#buildingSelect").value,
       floor_code: $("#floorSelect").value,
     });
+    if (version !== state.locationRequestVersion) return;
     fillSelect(
       $("#roomSelect"),
       data.items,
@@ -540,6 +564,7 @@
   }
 
   function stopQrLoginPolling() {
+    state.qrLoginGeneration += 1;
     if (state.qrLoginPollTimer) {
       clearInterval(state.qrLoginPollTimer);
       state.qrLoginPollTimer = null;
@@ -582,11 +607,15 @@
 
   async function pollQrLogin() {
     if (!state.qrLoginFlowId || state.qrLoginPolling) return;
+    const generation = state.qrLoginGeneration;
+    const flowId = state.qrLoginFlowId;
+    const isCurrent = () => generation === state.qrLoginGeneration && flowId === state.qrLoginFlowId;
     state.qrLoginPolling = true;
     try {
       const result = await apiPost("credentials/verify", {
-        flow_id: state.qrLoginFlowId,
+        flow_id: flowId,
       });
+      if (!isCurrent()) return;
       state.qrLoginPollFailures = 0;
       renderQrLoginStatus(result);
       if (["authorized", "rejected", "expired"].includes(result.phase)) {
@@ -599,6 +628,7 @@
         }
       }
     } catch (error) {
+      if (!isCurrent()) return;
       state.qrLoginPollFailures += 1;
       const message = error.message || String(error);
       if (state.qrLoginPollFailures < 3) {
@@ -617,17 +647,19 @@
         $("#restartQrLoginButton").hidden = false;
       }
     } finally {
-      state.qrLoginPolling = false;
+      if (isCurrent()) state.qrLoginPolling = false;
     }
   }
 
   async function startQrLogin() {
     stopQrLoginPolling();
+    const generation = state.qrLoginGeneration;
     state.qrLoginFlowId = "";
     state.qrLoginPollFailures = 0;
     const preflight = await apiPost("credentials/save", {
       mode: "qr_preflight",
     });
+    if (generation !== state.qrLoginGeneration) return;
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 7000);
@@ -645,6 +677,7 @@
         clearTimeout(timeout);
       }
       const probe = response.ok ? await response.json() : {};
+      if (generation !== state.qrLoginGeneration) return;
       if (
         !response.ok
         || probe.status !== "ok"
@@ -653,6 +686,7 @@
         throw new Error(`回调探测返回异常状态（HTTP ${response.status}）。`);
       }
     } catch (error) {
+      if (generation !== state.qrLoginGeneration) return;
       const detail = error?.name === "AbortError"
         ? "连接超时"
         : (error?.message || String(error));
@@ -670,6 +704,7 @@
       throw new Error("扫码回调端口不可访问，二维码未生成。");
     }
     const result = await apiPost("credentials/save", { mode: "qr" });
+    if (generation !== state.qrLoginGeneration) return;
     state.qrLoginFlowId = result.flow_id;
     renderQrLoginStatus(result, { includeImage: true });
     state.qrLoginPollTimer = setInterval(pollQrLogin, 2000);
@@ -977,6 +1012,7 @@
     busy($("#floorSelect"), loadRooms);
   });
   $("#roomSelect").addEventListener("change", () => {
+    state.locationRequestVersion += 1;
     state.editingRoom = null;
     $("#roomHint").textContent = [
       selectedName($("#areaSelect")), selectedName($("#buildingSelect")),
@@ -1043,6 +1079,10 @@
   }));
   $("#clearCredentialsButton").addEventListener("click", () => busy($("#clearCredentialsButton"), async () => {
     const result = await apiPost("credentials/clear");
+    stopQrLoginPolling();
+    state.qrLoginFlowId = "";
+    $("#qrLoginPanel").hidden = true;
+    $("#qrLoginImage").removeAttribute("src");
     toast(result.message);
     await loadData();
   }));

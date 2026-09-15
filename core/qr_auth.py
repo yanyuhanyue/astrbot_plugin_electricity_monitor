@@ -40,6 +40,7 @@ class QrAuthorizationFlow:
     callback_at: int | None = None
     completed_at: int | None = None
     verification: str = ""
+    credential_generation: int | None = None
     authorization_code: str = field(default="", repr=False)
     callback_context: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -193,6 +194,7 @@ class QrAuthorizationManager:
                 public_callback_url=callback_url,
                 created_at=now,
                 expires_at=now + self.ttl_seconds,
+                credential_generation=self.plugin.client.credential_generation,
             )
             snapshot = self._flow.snapshot(now)
             snapshot["qr_image"] = _qr_data_url(authorization_url)
@@ -298,6 +300,7 @@ class QrAuthorizationManager:
                 self._flow.result = "正在验证寝室电量接口，请稍候。"
                 code = self._flow.authorization_code
                 context = dict(self._flow.callback_context)
+                generation = self._flow.credential_generation
             rooms = _verification_rooms(self.plugin)
             result = await self.plugin.client.exchange_qr_authorization(
                 code,
@@ -308,6 +311,7 @@ class QrAuthorizationManager:
                 result["shiro_jid"],
                 str(result.get("ym_id", "") or ""),
                 verified=True,
+                expected_generation=generation,
             )
             room_validation_error = str(
                 result.get("room_validation_error", "") or ""

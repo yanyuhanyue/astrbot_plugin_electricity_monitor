@@ -93,6 +93,7 @@ class ElectricityStore:
                     interval_seconds INTEGER NOT NULL DEFAULT 900,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     alerted INTEGER NOT NULL DEFAULT 0,
+                    config_version INTEGER NOT NULL DEFAULT 1,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL,
                     UNIQUE(umo, alias)
@@ -157,6 +158,12 @@ class ElectricityStore:
                 "TEXT NOT NULL DEFAULT ''",
             )
             self._repair_session_identity_fields(connection)
+            self._ensure_column(
+                connection,
+                "subscriptions",
+                "config_version",
+                "INTEGER NOT NULL DEFAULT 1",
+            )
             self._ensure_column(
                 connection,
                 "subscription_runtime",
@@ -432,7 +439,8 @@ class ElectricityStore:
                         UPDATE subscriptions SET
                             alerted = CASE WHEN room_key <> ? THEN 0 ELSE alerted END,
                             room_key = ?, alias = ?, unit = ?, threshold_text = ?,
-                            interval_seconds = ?, enabled = ?, updated_at = ?
+                            interval_seconds = ?, enabled = ?, updated_at = ?,
+                            config_version = config_version + 1
                         WHERE id = ? AND umo = ?
                         """,
                         (

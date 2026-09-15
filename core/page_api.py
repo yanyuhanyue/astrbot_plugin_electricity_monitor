@@ -123,6 +123,7 @@ class PluginPageApi:
         shiro_jid = self._required(payload, "shiroJID")
         ym_id = str(payload.get("ymId", "") or "").strip()
         had_credentials = self._client().credential_status()["configured"]
+        generation = self._client().credential_generation
         candidate = self._client().temporary_client(shiro_jid, ym_id)
         await candidate.initialize()
         try:
@@ -147,6 +148,7 @@ class PluginPageApi:
                     candidate_ym_id,
                     verified=False,
                     error=str(exc),
+                    expected_generation=generation,
                 )
                 return self._ok(
                     {
@@ -187,6 +189,7 @@ class PluginPageApi:
             candidate_shiro,
             candidate_ym_id,
             verified=True,
+            expected_generation=generation,
         )
         return self._ok(
             {
@@ -211,9 +214,11 @@ class PluginPageApi:
             return self._ok(
                 await self.qr_auth.status(self._required(payload, "flow_id"))
             )
+        generation = self._client().credential_generation
         try:
             verification = await self._verify_login_state()
         except AuthExpiredError as exc:
+            self._service().check_credential_generation(generation)
             await self._service().handle_auth_expired(
                 str(exc),
                 credential_version=exc.credential_version,
@@ -226,7 +231,7 @@ class PluginPageApi:
                 level="warning",
             )
             raise
-        self._service().mark_credentials_verified()
+        self._service().mark_credentials_verified(expected_generation=generation)
         return self._ok(
             {
                 "message": (

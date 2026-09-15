@@ -154,7 +154,7 @@ class SessionImporter:
                 self._collect_value(
                     getattr(manager, attribute, None),
                     sessions,
-                    visited=set(),
+                    visited={},
                 )
             except Exception as exc:
                 self._record(
@@ -174,7 +174,7 @@ class SessionImporter:
                 value = method()
                 if inspect.isawaitable(value):
                     value = await value
-                self._collect_value(value, sessions, visited=set())
+                self._collect_value(value, sessions, visited={})
             except Exception as exc:
                 self._record(f"{label}.{name}()", "error", f"调用失败：{exc}", 0)
             else:
@@ -186,7 +186,7 @@ class SessionImporter:
         sessions: dict[str, dict[str, str]],
         *,
         label: str = "",
-        visited: set[int] | None = None,
+        visited: dict[int, Any] | None = None,
         depth: int = 0,
     ) -> None:
         if value is None or depth > MAX_TRAVERSAL_DEPTH:
@@ -197,11 +197,12 @@ class SessionImporter:
         if isinstance(value, (bytes, bytearray, bool, int, float, complex)):
             return
         if visited is None:
-            visited = set()
+            visited = {}
         identity = id(value)
         if identity in visited:
             return
-        visited.add(identity)
+        # Retain objects for the traversal: temporary dict IDs may otherwise be reused.
+        visited[identity] = value
         if isinstance(value, dict):
             display = str(
                 _first(
